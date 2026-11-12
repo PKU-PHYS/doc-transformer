@@ -13,7 +13,7 @@ class TokenEmbedding(nn.Module):
     """
     负责将所有解析出的 LeafNode 转化为 (N, d_model) 的最终 token embedding。
     
-    最终嵌入 = 值编码 + 路径编码（不再包含组嵌入，组信息由 fork bias 在注意力层提供）
+    最终嵌入 = 值编码 + 路径编码（不再包含组嵌入，组信息由结构偏置在注意力层提供）
     """
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -27,6 +27,7 @@ class TokenEmbedding(nn.Module):
             fourier_learnable=config.fourier_learnable,
             exponent_min=config.exponent_min,
             exponent_max=config.exponent_max,
+            numeric_path_film=config.numeric_path_film,
         )
         
         self.path_encoder = GRUPathEncoder(
@@ -66,22 +67,10 @@ class TokenEmbedding(nn.Module):
             unique_embs = None
             text_to_idx = {}
 
-        # ── 第二步：值编码 ──
-        if str_values:
-            lm_value_embs = unique_embs[[text_to_idx[s] for s in str_values]]
-        else:
-            lm_value_embs = None
-
-        node_types = [l.value_type for l in leaves]
-        raw_values = [l.value for l in leaves]
-        val_embs = self.value_encoder(node_types, raw_values, lm_embeddings=lm_value_embs)
-        
-        # ── 第三步：路径编码 — 全量批构建，零逐元素 CUDA 操作 ──
+        # ── 第二步：路径编码 — 全量批构建，零逐元素 CUDA 操作 ──
         lm_dim = frozen_lm.dim()
         max_path_len = max(len(l.path) for l in leaves) if leaves else 0
         
-        # 在 Python 侧收集所有数据为普通列表，最后一次性创建张量
-        # (a) path_types: 构建 (N, max_path_len) 的扁平列表
         types_data = []
         for leaf in leaves:
             L = len(leaf.path_types)
@@ -91,12 +80,9 @@ class TokenEmbedding(nn.Module):
         path_types = torch.tensor(types_data, dtype=torch.long, device=device
                                   ).reshape(N, max_path_len)
         
-        # (b) valid_lens
         lens_data = [len(leaf.path) for leaf in leaves]
         valid_lens = torch.tensor(lens_data, dtype=torch.long, device=device)
         
-        # (c) path_text_embs: 用高级索引一次性填充
-        #     收集所有 (row, col, text_idx) 三元组
         row_indices = []
         col_indices = []
         emb_indices = []
@@ -109,13 +95,25 @@ class TokenEmbedding(nn.Module):
         
         path_text_embs = torch.zeros(N, max_path_len, lm_dim, device=device)
         if row_indices:
-            # 一次性高级索引赋值 → 1 次 CUDA 操作代替 N×L 次
             path_text_embs[row_indices, col_indices] = unique_embs[emb_indices]
         
-        # path_depths 未被 GRU 实际使用，传零张量
         path_depths = torch.zeros(N, max_path_len, dtype=torch.long, device=device)
-        
         path_embs = self.path_encoder(path_text_embs, path_depths, path_types, valid_lens)
+
+        # ── 第三步：值编码 ──
+        if str_values:
+            lm_value_embs = unique_embs[[text_to_idx[s] for s in str_values]]
+        else:
+            lm_value_embs = None
+
+        node_types = [l.value_type for l in leaves]
+        raw_values = [l.value for l in leaves]
+        val_embs = self.value_encoder(
+            node_types,
+            raw_values,
+            lm_embeddings=lm_value_embs,
+            path_context=path_embs if self.value_encoder.numeric_path_film else None,
+        )
         
-        # ── 最终求和（值 + 路径，组信息由 fork bias 在注意力层提供）──
+        # ── 最终求和（值 + 路径，组信息由结构偏置在注意力层提供）──
         return val_embs + path_embs

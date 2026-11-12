@@ -17,6 +17,7 @@ import json
 import random
 import argparse
 import functools
+from dataclasses import asdict
 import torch
 import matplotlib
 matplotlib.use("Agg")  # 无头模式
@@ -244,8 +245,13 @@ def train_stage(
     global_step: int = 0,
     checkpoint_interval: int = 5,
     resume_ckpt: dict = None,
+    val_dataset=None,
     test_dataset=None,
+    eval_test: bool = False,
     eval_metric: str = "rmse",
+    log_every: int = 50,
+    eval_train_every: int = 1,
+    sample_every: int = 1,
 ) -> dict:
     """
     训练单个 Stage，基于 loss plateau 自动结束。
@@ -334,14 +340,12 @@ def train_stage(
         if "global_step" in resume_ckpt:
             global_step = resume_ckpt["global_step"]
         
-        # 恢复 scheduler 状态：优先使用 state_dict（精确），fallback 到循环快进
         if "scheduler" in resume_ckpt:
             scheduler.load_state_dict(resume_ckpt["scheduler"])
         else:
             resume_steps = start_epoch * steps_per_epoch
             for _ in range(resume_steps):
                 scheduler.step()
-        # 恢复随机状态，确保数据生成和 dropout 等完全一致
         if "rng_states" in resume_ckpt:
             set_rng_states(resume_ckpt["rng_states"])
         resumed_lr = optimizer.param_groups[0]["lr"]
@@ -353,12 +357,12 @@ def train_stage(
         "losses": [],
         "epoch_times": [],
         "best_loss": best_loss,
+        "best_val_metric": float("inf"),
+        "best_val_epoch": 0,
         "stopped_at_epoch": 0,
         "reason": "",
     }
 
-    # num_workers=0：预计算 structural_bias 后 collate 极轻量（pad+stack），
-    # 多进程 fork 反而因 COW 复制预解析数据集（数百万 Python 对象）而严重拖慢启动
     loader = DataLoader(
         dataset,
         batch_size=train_config.batch_size,
@@ -367,8 +371,18 @@ def train_stage(
         num_workers=train_config.num_workers,
     )
 
+    val_loader = None
+    if val_dataset is not None:
+        val_loader = DataLoader(
+            val_dataset,
+            batch_size=train_config.batch_size,
+            shuffle=False,
+            collate_fn=functools.partial(collate_fn, max_tokens=model_config.max_tokens),
+            num_workers=0,
+        )
+
     test_loader = None
-    if test_dataset is not None:
+    if eval_test and test_dataset is not None:
         test_loader = DataLoader(
             test_dataset,
             batch_size=train_config.batch_size,
@@ -406,20 +420,23 @@ def train_stage(
             n_batches += 1
             global_step += 1
 
-            # ── TensorBoard: per-step metrics ──
             if writer is not None:
                 writer.add_scalar(f"{stage_name}/batch_loss", batch_loss, global_step)
                 writer.add_scalar(f"{stage_name}/lr", optimizer.param_groups[0]["lr"], global_step)
                 writer.add_scalar(f"{stage_name}/grad_norm", grad_norm.item(), global_step)
 
-            # ── 每 batch 输出 loss ──
-            avg_tokens = sum(len(l) for l in batched_leaves) / len(batched_leaves)
-            lr_now = optimizer.param_groups[0]["lr"]
-            print(f"  [{time.strftime('%H:%M:%S')}] [{stage_name}] E{epoch+1:03d} "
-                  f"B{batch_idx:04d}/{len(loader)} "
-                  f"Loss={batch_loss:.6f} "
-                  f"tokens={avg_tokens:.0f} "
-                  f"lr={lr_now:.2e}")
+            should_log_batch = (
+                log_every > 0
+                and (batch_idx == 0 or (batch_idx + 1) % log_every == 0 or batch_idx + 1 == len(loader))
+            )
+            if should_log_batch:
+                avg_tokens = sum(len(l) for l in batched_leaves) / len(batched_leaves)
+                lr_now = optimizer.param_groups[0]["lr"]
+                print(f"  [{time.strftime('%H:%M:%S')}] [{stage_name}] E{epoch+1:03d} "
+                      f"B{batch_idx:04d}/{len(loader)} "
+                      f"Loss={batch_loss:.6f} "
+                      f"tokens={avg_tokens:.0f} "
+                      f"lr={lr_now:.2e}")
                       
             scheduler.step()
 
@@ -428,7 +445,6 @@ def train_stage(
         stage_log["losses"].append(avg_loss)
         stage_log["epoch_times"].append(epoch_time)
 
-        # GPU 监控
         if device == "cuda":
             mem_alloc = torch.cuda.memory_allocated() / 1024**3
             mem_peak = torch.cuda.max_memory_allocated() / 1024**3
@@ -436,7 +452,6 @@ def train_stage(
         else:
             mem_info = ""
 
-        # ── Patience 检查 ──
         if avg_loss < best_loss - 1e-5:
             best_loss = avg_loss
             patience_counter = 0
@@ -450,32 +465,72 @@ def train_stage(
               f"Time={epoch_time:.1f}s"
               f"{mem_info}")
 
-        # ── 每 epoch 结束展示一个诊断案例 ──
-        _log_sample_case(model, out, batched_leaves, batched_masks,
-                         sample_idx=0, stage_name=stage_name,
-                         epoch=epoch+1, batch_idx=batch_idx)
+        if sample_every > 0 and (epoch + 1) % sample_every == 0:
+            _log_sample_case(model, out, batched_leaves, batched_masks,
+                             sample_idx=0, stage_name=stage_name,
+                             epoch=epoch+1, batch_idx=batch_idx)
 
         # ── Train 评估 ──
-        train_score = evaluate(model, loader, device, metric=eval_metric)
-        train_metric_name = f"train_{eval_metric}"
-        stage_log.setdefault(train_metric_name, []).append(train_score)
-        if writer is not None:
-            writer.add_scalar(f"{stage_name}/{train_metric_name}", train_score, epoch + 1)
+        train_score = None
+        should_eval_train = (
+            eval_train_every > 0
+            and ((epoch + 1) % eval_train_every == 0 or epoch + 1 == max_epochs)
+        )
+        if should_eval_train:
+            train_score = evaluate(model, loader, device, metric=eval_metric)
+            train_metric_name = f"train_{eval_metric}"
+            stage_log.setdefault(train_metric_name, []).append(train_score)
+            if writer is not None:
+                writer.add_scalar(f"{stage_name}/{train_metric_name}", train_score, epoch + 1)
 
-        # ── Test 评估 ──
+        # ── Validation 评估（Matbench 优化阶段只看 val,不碰 held-out test）──
+        val_score = None
+        if val_loader is not None:
+            val_score = evaluate(model, val_loader, device, metric=eval_metric)
+            val_metric_name = f"val_{eval_metric}"
+            stage_log.setdefault(val_metric_name, []).append(val_score)
+            if writer is not None:
+                writer.add_scalar(f"{stage_name}/{val_metric_name}", val_score, epoch + 1)
+            if val_score < stage_log["best_val_metric"]:
+                stage_log["best_val_metric"] = val_score
+                stage_log["best_val_epoch"] = epoch + 1
+                save_checkpoint(
+                    model,
+                    f"{stage_name}_best_val",
+                    checkpoint_dir,
+                    log=stage_log,
+                    optimizer=optimizer,
+                    scheduler=scheduler,
+                    scaler=scaler,
+                    epoch=epoch + 1,
+                    best_loss=best_loss,
+                    stage_name=stage_name,
+                    global_step=global_step,
+                )
+
+        # ── Test 评估（必须显式 --eval-test,避免调参泄漏）──
+        test_score = None
         if test_loader is not None:
             test_score = evaluate(model, test_loader, device, metric=eval_metric)
             test_metric_name = f"test_{eval_metric}"
             stage_log.setdefault(test_metric_name, []).append(test_score)
             if writer is not None:
                 writer.add_scalar(f"{stage_name}/{test_metric_name}", test_score, epoch + 1)
-            print(f"  🎯 Train {eval_metric.upper()}: {train_score:.4f}  |  "
-                  f"Test {eval_metric.upper()}: {test_score:.4f}  |  "
-                  f"Gap: {test_score - train_score:.4f}")
-        else:
-            print(f"  🎯 Train {eval_metric.upper()}: {train_score:.4f}")
 
-        # ── TensorBoard: per-epoch metrics ──
+        score_parts = []
+        if train_score is not None:
+            score_parts.append(f"Train {eval_metric.upper()}: {train_score:.4f}")
+        if val_score is not None:
+            score_parts.append(f"Val {eval_metric.upper()}: {val_score:.4f}")
+            if train_score is not None:
+                score_parts.append(f"ValGap: {val_score - train_score:.4f}")
+        if test_score is not None:
+            score_parts.append(f"Test {eval_metric.upper()}: {test_score:.4f}")
+            if train_score is not None:
+                score_parts.append(f"TestGap: {test_score - train_score:.4f}")
+        if score_parts:
+            print("  🎯 " + "  |  ".join(score_parts))
+
         if writer is not None:
             writer.add_scalar(f"{stage_name}/epoch_avg_loss", avg_loss, epoch + 1)
             writer.add_scalar(f"{stage_name}/epoch_time", epoch_time, epoch + 1)
@@ -485,7 +540,6 @@ def train_stage(
                 writer.add_scalar(f"{stage_name}/gpu_peak_GiB", mem_peak, epoch + 1)
             writer.flush()
 
-        # ── 定期保存 checkpoint（含完整训练状态）──
         if (epoch + 1) % checkpoint_interval == 0:
             save_checkpoint(model, f"{stage_name}_e{epoch+1}",
                             checkpoint_dir,
@@ -494,7 +548,6 @@ def train_stage(
                             best_loss=best_loss, stage_name=stage_name,
                             global_step=global_step)
 
-        # ── 收敛退出 ──
         if patience_counter >= patience:
             print(f"\n  ⏹️  {stage_name} converged! "
                   f"No improvement for {patience} epochs. "
@@ -533,7 +586,6 @@ def save_checkpoint(model, name, checkpoint_dir, log=None,
         ckpt["stage"] = stage_name
     if global_step is not None:
         ckpt["global_step"] = global_step
-    # 保存随机状态，确保 resume 后完全可复现
     ckpt["rng_states"] = get_rng_states()
     torch.save(ckpt, ckpt_path)
     print(f"  💾 Checkpoint: {ckpt_path}")
@@ -542,6 +594,7 @@ def save_checkpoint(model, name, checkpoint_dir, log=None,
         with open(log_path, "w") as f:
             json.dump(log, f, indent=2)
         print(f"  📄 Log: {log_path}")
+
 
 def main():
     parser = argparse.ArgumentParser(description="Train Document Transformer",
@@ -555,7 +608,6 @@ def main():
     parser.add_argument("--model-size", type=str, default="large",
                         choices=list(MODEL_PRESETS.keys()),
                         help=f"Model size preset ({', '.join(MODEL_PRESETS.keys())})")
-    # Matbench 特有选项（由 data.matbench.configs 模块管理）
     from data.matbench.configs import (
         register_args as register_matbench_args,
         validate_args as validate_matbench_args,
@@ -563,32 +615,182 @@ def main():
     register_matbench_args(parser)
     parser.add_argument("--warm-restart", action="store_true", default=False,
                         help="With --resume: only load model weights, discard optimizer/scheduler/RNG")
+    parser.add_argument("--matbench-split", type=str, default="official",
+                        choices=["official", "random"],
+                        help="[Matbench] Split strategy. official uses Matbench v0.1 folds")
+    parser.add_argument("--matbench-fold", type=int, default=0,
+                        help="[Matbench] Official fold number to use (default: 0)")
+    parser.add_argument("--matbench-val-ratio", type=float, default=0.1,
+                        help="[Matbench] Internal validation ratio carved only from official train+val")
+    parser.add_argument("--eval-test", action="store_true", default=False,
+                        help="Evaluate held-out test each epoch. Keep off during model selection.")
+    parser.add_argument("--batch-size", type=int, default=None,
+                        help="Override TrainConfig.batch_size")
+    parser.add_argument("--lr", type=float, default=None,
+                        help="Override TrainConfig.lr")
+    parser.add_argument("--dropout", type=float, default=None,
+                        help="Override ModelConfig.dropout")
+    parser.add_argument("--weight-decay", type=float, default=None,
+                        help="Override TrainConfig.weight_decay")
+    parser.add_argument("--structural-bias-lr-mult", type=float, default=None,
+                        help="Override TrainConfig.structural_bias_lr_mult")
+    parser.add_argument("--bias-is-group-fork", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for array-instance group forks")
+    parser.add_argument("--bias-first-diff", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for common path prefix length")
+    parser.add_argument("--bias-tree-dist", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for LCA tree distance")
+    parser.add_argument("--bias-same-parent", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for sibling leaves with the same parent")
+    parser.add_argument("--bias-shared-group-depth", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for shared array-instance ancestors")
+    parser.add_argument("--bias-same-path-template", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable structural bias for leaves with the same dict-key path template")
+    parser.add_argument("--bias-value-type-pair", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable directional structural bias for query/key value-type pairs")
+    parser.add_argument("--bias-discrete-depths", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Use categorical embeddings for depth-like structural bias levels")
+    parser.add_argument("--bias-discrete-depth-bins", type=int, default=None,
+                        help="Number of bins for categorical depth-like structural bias levels")
+    parser.add_argument("--max-cpu-workers", type=int, default=None,
+                        help="Override TrainConfig.max_cpu_workers")
+    parser.add_argument("--loss-exponent-min", type=int, default=None,
+                        help="Override ModelConfig.loss_exponent_min")
+    parser.add_argument("--loss-exponent-max", type=int, default=None,
+                        help="Override ModelConfig.loss_exponent_max")
+    parser.add_argument("--loss-scale-power", type=float, default=None,
+                        help="Override ModelConfig.loss_scale_power")
+    parser.add_argument("--loss-compression-scale", type=float, default=None,
+                        help="Override ModelConfig.loss_compression_scale")
+    parser.add_argument("--numeric-loss", type=str, default=None,
+                        choices=["huber", "l1"],
+                        help="Override ModelConfig.numeric_loss")
+    parser.add_argument("--numeric-path-film", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Modulate numeric value embeddings with their JSON path embeddings")
+    parser.add_argument("--numeric-huber-delta", type=float, default=None,
+                        help="Override ModelConfig.numeric_huber_delta")
+    parser.add_argument("--use-zero-head", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable numeric zero auxiliary/classification head")
+    parser.add_argument("--zero-threshold", type=float, default=None,
+                        help="Override ModelConfig.zero_threshold")
+    parser.add_argument("--zero-neg-weight", type=float, default=None,
+                        help="Override ModelConfig.zero_neg_weight")
+    parser.add_argument("--max-epochs", type=int, default=None,
+                        help="Override every stage max_epochs")
+    parser.add_argument("--patience", type=int, default=None,
+                        help="Override every stage patience")
+    parser.add_argument("--seed", type=int, default=None,
+                        help="Training seed (model init + batch shuffle) for independent ensemble "
+                             "members; data split is fixed (loader seed 42) and unaffected")
+    parser.add_argument("--checkpoint-interval", type=int, default=10,
+                        help="Save training-state checkpoints every N epochs")
+    parser.add_argument("--log-every", type=int, default=50,
+                        help="Print one training batch every N batches (0 disables batch prints)")
+    parser.add_argument("--sample-every", type=int, default=1,
+                        help="Print one diagnostic sample every N epochs (0 disables sample prints)")
+    parser.add_argument("--eval-train-every", type=int, default=1,
+                        help="Evaluate train split every N epochs (0 disables train MAE)")
     args = parser.parse_args()
     validate_matbench_args(args, parser)
 
-    set_seed(SEED)
+    seed = args.seed if args.seed is not None else SEED
+    set_seed(seed)
 
     model_config, train_config = get_configs(args.model_size)
+    if args.batch_size is not None:
+        train_config.batch_size = args.batch_size
+    if args.lr is not None:
+        train_config.lr = args.lr
+    if args.dropout is not None:
+        model_config.dropout = args.dropout
+    if args.weight_decay is not None:
+        train_config.weight_decay = args.weight_decay
+    if args.structural_bias_lr_mult is not None:
+        train_config.structural_bias_lr_mult = args.structural_bias_lr_mult
+    if args.bias_is_group_fork is not None:
+        model_config.bias_is_group_fork = args.bias_is_group_fork
+    if args.bias_first_diff is not None:
+        model_config.bias_first_diff = args.bias_first_diff
+    if args.bias_tree_dist is not None:
+        model_config.bias_tree_dist = args.bias_tree_dist
+    if args.bias_same_parent is not None:
+        model_config.bias_same_parent = args.bias_same_parent
+    if args.bias_shared_group_depth is not None:
+        model_config.bias_shared_group_depth = args.bias_shared_group_depth
+    if args.bias_same_path_template is not None:
+        model_config.bias_same_path_template = args.bias_same_path_template
+    if args.bias_value_type_pair is not None:
+        model_config.bias_value_type_pair = args.bias_value_type_pair
+    if args.bias_discrete_depths is not None:
+        model_config.bias_discrete_depths = args.bias_discrete_depths
+    if args.bias_discrete_depth_bins is not None:
+        model_config.bias_discrete_depth_bins = args.bias_discrete_depth_bins
+    if args.max_cpu_workers is not None:
+        train_config.max_cpu_workers = args.max_cpu_workers
+    if args.loss_exponent_min is not None:
+        model_config.loss_exponent_min = args.loss_exponent_min
+    if args.loss_exponent_max is not None:
+        model_config.loss_exponent_max = args.loss_exponent_max
+    if args.loss_scale_power is not None:
+        model_config.loss_scale_power = args.loss_scale_power
+    if args.loss_compression_scale is not None:
+        model_config.loss_compression_scale = args.loss_compression_scale
+    if args.numeric_loss is not None:
+        model_config.numeric_loss = args.numeric_loss
+    if args.numeric_path_film is not None:
+        model_config.numeric_path_film = args.numeric_path_film
+    if args.numeric_huber_delta is not None:
+        model_config.numeric_huber_delta = args.numeric_huber_delta
+    if args.use_zero_head is not None:
+        model_config.use_zero_head = args.use_zero_head
+    if args.zero_threshold is not None:
+        model_config.zero_threshold = args.zero_threshold
+    if args.zero_neg_weight is not None:
+        model_config.zero_neg_weight = args.zero_neg_weight
     print(f"  📐 Model preset: {args.model_size}")
 
     is_matbench = args.dataset.startswith("matbench_")
 
     if is_matbench:
-        # ═══════════════════════════════════════════
-        # Matbench 路径
-        # ═══════════════════════════════════════════
         from data.matbench import MatbenchLoader, MatbenchDataset
         from data.matbench.configs import get_matbench_config, build_dataset_options, build_cache_tag
 
         mb_config = get_matbench_config(args.dataset)
-        eval_metric = mb_config.metric  # "mae"
+        eval_metric = mb_config.metric
 
-        # 合并 CLI 选项到 dataset_options（逻辑由 configs 模块管理）
         dataset_options = build_dataset_options(args, mb_config)
 
         print(f"Model: d={model_config.d_model}, L={model_config.n_layers}, "
               f"H={model_config.n_heads}, ff={model_config.d_ff}")
-        print(f"Train: bs={train_config.batch_size}, lr={train_config.lr}")
+        print(f"Train: bs={train_config.batch_size}, lr={train_config.lr}, "
+              f"weight_decay={train_config.weight_decay}, "
+              f"bias_lr_mult={train_config.structural_bias_lr_mult}")
+        print(f"Structural bias: group_fork={model_config.bias_is_group_fork}, "
+              f"first_diff={model_config.bias_first_diff}, "
+              f"tree_dist={model_config.bias_tree_dist}, "
+              f"same_parent={model_config.bias_same_parent}, "
+              f"shared_group_depth={model_config.bias_shared_group_depth}, "
+              f"same_path_template={model_config.bias_same_path_template}, "
+              f"value_type_pair={model_config.bias_value_type_pair}, "
+              f"discrete_depths={model_config.bias_discrete_depths}, "
+              f"discrete_depth_bins={model_config.bias_discrete_depth_bins}")
+        print(f"Numeric loss: exponent=[{model_config.loss_exponent_min},"
+              f"{model_config.loss_exponent_max}], scale_power={model_config.loss_scale_power}, "
+              f"compression={model_config.loss_compression_scale}, "
+              f"loss={model_config.numeric_loss}, "
+              f"path_film={model_config.numeric_path_film}, "
+              f"huber_delta={model_config.numeric_huber_delta}, "
+              f"zero_head={model_config.use_zero_head}")
         print(f"Matbench task: {args.dataset} — {mb_config.description}")
         print(f"Eval metric: {eval_metric.upper()}")
         if dataset_options:
@@ -597,20 +799,39 @@ def main():
         mb_loader = MatbenchLoader(args.dataset,
                                    max_tokens=model_config.max_tokens,
                                    dataset_options=dataset_options,
-                                   max_cpu_workers=train_config.max_cpu_workers)
+                                   max_cpu_workers=train_config.max_cpu_workers,
+                                   split_strategy=args.matbench_split,
+                                   fold=args.matbench_fold,
+                                   val_ratio=args.matbench_val_ratio,
+                                   include_test_targets=args.eval_test)
         stages = mb_config.stages
 
     else:
-        # ═══════════════════════════════════════════
-        # Tabular 路径 (保持不变)
-        # ═══════════════════════════════════════════
         from data.tabular.configs import get_dataset_config
         ds_config = get_dataset_config(args.dataset)
         eval_metric = "rmse"
 
         print(f"Model: d={model_config.d_model}, L={model_config.n_layers}, "
               f"H={model_config.n_heads}, ff={model_config.d_ff}")
-        print(f"Train: bs={train_config.batch_size}, lr={train_config.lr}")
+        print(f"Train: bs={train_config.batch_size}, lr={train_config.lr}, "
+              f"weight_decay={train_config.weight_decay}, "
+              f"bias_lr_mult={train_config.structural_bias_lr_mult}")
+        print(f"Structural bias: group_fork={model_config.bias_is_group_fork}, "
+              f"first_diff={model_config.bias_first_diff}, "
+              f"tree_dist={model_config.bias_tree_dist}, "
+              f"same_parent={model_config.bias_same_parent}, "
+              f"shared_group_depth={model_config.bias_shared_group_depth}, "
+              f"same_path_template={model_config.bias_same_path_template}, "
+              f"value_type_pair={model_config.bias_value_type_pair}, "
+              f"discrete_depths={model_config.bias_discrete_depths}, "
+              f"discrete_depth_bins={model_config.bias_discrete_depth_bins}")
+        print(f"Numeric loss: exponent=[{model_config.loss_exponent_min},"
+              f"{model_config.loss_exponent_max}], scale_power={model_config.loss_scale_power}, "
+              f"compression={model_config.loss_compression_scale}, "
+              f"loss={model_config.numeric_loss}, "
+              f"path_film={model_config.numeric_path_film}, "
+              f"huber_delta={model_config.numeric_huber_delta}, "
+              f"zero_head={model_config.use_zero_head}")
         print(f"Dataset config: n_rows={ds_config.n_rows}, "
               f"stages={len(ds_config.stages)}, task={ds_config.task_type}")
 
@@ -633,42 +854,72 @@ def main():
         print(f"  Target: {table_loader.target_col}")
         stages = ds_config.stages
 
+    if args.max_epochs is not None or args.patience is not None:
+        stages = [
+            type(s)(
+                name=s.name,
+                max_epochs=args.max_epochs if args.max_epochs is not None else s.max_epochs,
+                patience=args.patience if args.patience is not None else s.patience,
+            )
+            for s in stages
+        ]
+
     device = train_config.device
     frozen_lm = FrozenLM(model_config.frozen_lm_name, device=device)
     model = DocumentTransformer(model_config, frozen_lm).to(device)
 
-    # Resume
     resume_ckpt = None
     if args.resume:
-        print(f"\n  \U0001f504 Resuming from: {args.resume}")
+        print(f"\n  🔄 Resuming from: {args.resume}")
         ckpt = torch.load(args.resume, map_location=device, weights_only=False)
         model.load_state_dict(ckpt["model"])
         if args.warm_restart:
-            # Warm restart: 只加载模型权重，optimizer/scheduler/RNG 全部重新初始化
             resume_ckpt = None
             print(f"  🔥 Warm restart: loaded weights only (fresh optimizer/scheduler)")
         else:
             resume_ckpt = ckpt
-        print(f"  \u2705 Loaded. epoch={ckpt.get('epoch', '?')}, "
+        print(f"  ✅ Loaded. epoch={ckpt.get('epoch', '?')}, "
               f"best_loss={ckpt.get('best_loss', '?')}")
 
     total_params = sum(p.numel() for p in model.parameters())
     print(f"Total trainable params: {total_params:,} ({total_params/1e6:.1f}M)")
 
-    # ── 构建 run_name：{timestamp}_{dataset}{opts_tag} ──
     timestamp = time.strftime("%Y%m%d_%H%M%S")
     opts_tag = ""
     if is_matbench:
         from data.matbench.configs import build_cache_tag
         opts_tag = build_cache_tag(dataset_options)
     run_name = f"{timestamp}_{args.dataset}{opts_tag}"
+    if seed != SEED:
+        run_name += f"_seed{seed}"
     if args.resume:
         run_name += "_resumed"
     checkpoint_dir = os.path.join(train_config.checkpoint_dir, run_name)
     os.makedirs(checkpoint_dir, exist_ok=True)
     print(f"Checkpoint dir: {checkpoint_dir}")
 
-    # ── TensorBoard ──
+    run_metadata = {
+        "seed": seed,
+        "dataset": args.dataset,
+        "model_size": args.model_size,
+        "model_config": asdict(model_config),
+        "train_config": asdict(train_config),
+        "cli_args": vars(args),
+    }
+    if is_matbench:
+        run_metadata["dataset_options"] = dataset_options
+        run_metadata["matbench_split"] = {
+            "strategy": args.matbench_split,
+            "fold": args.matbench_fold,
+            "val_ratio": args.matbench_val_ratio,
+            "eval_test": args.eval_test,
+            "loader_metadata": getattr(mb_loader, "split_metadata", {}),
+        }
+    metadata_path = os.path.join(checkpoint_dir, "run_metadata.json")
+    with open(metadata_path, "w") as f:
+        json.dump(run_metadata, f, indent=2, sort_keys=True)
+    print(f"  🧾 Run metadata: {metadata_path}")
+
     writer = SummaryWriter(log_dir=os.path.join("runs", run_name))
     print(f"  📊 TensorBoard: runs/{run_name}")
     print(f"     Launch: tensorboard --logdir runs/")
@@ -676,38 +927,75 @@ def main():
     writer.add_text("config/model", f"d={model_config.d_model}, L={model_config.n_layers}, "
                      f"H={model_config.n_heads}, ff={model_config.d_ff}")
     writer.add_text("config/train", f"bs={train_config.batch_size}, lr={train_config.lr}, "
+                     f"weight_decay={train_config.weight_decay}, "
+                     f"bias_lr_mult={train_config.structural_bias_lr_mult}, "
                      f"dataset={args.dataset}")
+    writer.add_text(
+        "config/structural_bias",
+        f"is_group_fork={model_config.bias_is_group_fork}, "
+        f"first_diff={model_config.bias_first_diff}, "
+        f"tree_dist={model_config.bias_tree_dist}, "
+        f"same_parent={model_config.bias_same_parent}, "
+        f"shared_group_depth={model_config.bias_shared_group_depth}, "
+        f"same_path_template={model_config.bias_same_path_template}, "
+        f"value_type_pair={model_config.bias_value_type_pair}, "
+        f"discrete_depths={model_config.bias_discrete_depths}, "
+        f"discrete_depth_bins={model_config.bias_discrete_depth_bins}",
+    )
+    writer.add_text(
+        "config/numeric_loss",
+        f"loss_exponent_min={model_config.loss_exponent_min}, "
+        f"loss_exponent_max={model_config.loss_exponent_max}, "
+        f"loss_scale_power={model_config.loss_scale_power}, "
+        f"loss_compression_scale={model_config.loss_compression_scale}, "
+        f"numeric_loss={model_config.numeric_loss}, "
+        f"numeric_path_film={model_config.numeric_path_film}, "
+        f"numeric_huber_delta={model_config.numeric_huber_delta}, "
+        f"use_zero_head={model_config.use_zero_head}, "
+        f"zero_threshold={model_config.zero_threshold}, "
+        f"zero_neg_weight={model_config.zero_neg_weight}",
+    )
     if is_matbench:
         opts_str = ", ".join(f"{k}={v}" for k, v in sorted(dataset_options.items())) or "default"
         writer.add_text("config/dataset_options", opts_str)
+        writer.add_text(
+            "config/matbench_split",
+            f"strategy={args.matbench_split}, fold={args.matbench_fold}, "
+            f"val_ratio={args.matbench_val_ratio}, eval_test={args.eval_test}",
+        )
 
     all_logs = {}
 
-    # ── 按配方中的 stages 逐阶段训练 ──
     global_step = 0
     for stage_idx, stage_cfg in enumerate(stages):
         if is_matbench:
-            # 构建含选项的 cache_tag（逻辑由 configs 模块管理）
             opts_tag = build_cache_tag(dataset_options)
+            split_tag = f"{args.matbench_split}_f{args.matbench_fold}_val{args.matbench_val_ratio:g}"
 
-            # Matbench: 每个 doc 是独立嵌套 JSON
             dataset = MatbenchDataset(
                 docs=mb_loader.train_docs,
                 max_tokens=model_config.max_tokens,
-                cache_tag=f"{args.dataset}{opts_tag}_train",
+                cache_tag=f"{args.dataset}{opts_tag}_{split_tag}_train",
             )
-            test_ds = MatbenchDataset(
-                docs=mb_loader.test_docs,
+            val_ds = MatbenchDataset(
+                docs=mb_loader.val_docs,
                 max_tokens=model_config.max_tokens,
-                cache_tag=f"{args.dataset}{opts_tag}_test",
-            )
+                cache_tag=f"{args.dataset}{opts_tag}_{split_tag}_val",
+            ) if mb_loader.val_docs else None
+            test_ds = None
+            if args.eval_test:
+                test_ds = MatbenchDataset(
+                    docs=mb_loader.test_docs,
+                    max_tokens=model_config.max_tokens,
+                    cache_tag=f"{args.dataset}{opts_tag}_{split_tag}_test",
+                )
         else:
-            # Tabular: 多行表格 + BallTree 邻居
             dataset = TabularDataset(
                 loader=table_loader,
                 n_rows=ds_config.n_rows,
                 max_tokens=model_config.max_tokens,
             )
+            val_ds = None
             test_ds = TabularDataset(
                 loader=test_loader,
                 n_rows=ds_config.n_rows,
@@ -728,13 +1016,18 @@ def main():
             writer=writer,
             global_step=global_step,
             resume_ckpt=resume_ckpt if stage_idx == 0 else None,
+            val_dataset=val_ds,
             test_dataset=test_ds,
+            eval_test=args.eval_test if is_matbench else True,
             eval_metric=eval_metric,
+            checkpoint_interval=args.checkpoint_interval,
+            log_every=args.log_every,
+            sample_every=args.sample_every,
+            eval_train_every=args.eval_train_every,
         )
         save_checkpoint(model, f"{stage_cfg.name}_final", checkpoint_dir, log)
         all_logs[stage_cfg.name] = log
 
-    # ── 保存日志 ──
     log_path = os.path.join(checkpoint_dir, "training_log.json")
     with open(log_path, "w") as f:
         json.dump(all_logs, f, indent=2)
@@ -756,4 +1049,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

@@ -8,12 +8,12 @@ class FourierFeatureEncoder(nn.Module):
     傅里叶特征映射，消除标准 MLP 的谱偏见。
     将一维标量展开为高频正余弦特征，然后再投影回 d_model。
     
-    在 Base-2 Mantissa-Exponent 架构中，此编码器仅处理尾数 M ∈ [-1, 1]（由 torch.frexp 产生）。
+    在双倍程平滑 Mantissa-Exponent 架构中，此编码器处理归一化连续尾数 m ∈ (-1, 1)。
     """
     def __init__(self, n_feats: int, d_model: int, learnable: bool = True):
         super().__init__()
         if learnable:
-            # 对数均匀分布初始化频率，为 M ∈ [-1, 1] 优化
+            # 对数均匀分布初始化频率，为 m ∈ [-1, 1] 优化
             # [0.1, 100]: 最低频率捕捉宏观趋势，最高频率区分 0.50 和 0.51 的微小差异
             freqs = 10.0 ** torch.empty(n_feats).uniform_(-1, 2)
             self.freqs = nn.Parameter(freqs) 
@@ -45,17 +45,20 @@ class ValueEncoder(nn.Module):
     统一的值编码器入口。
     根据叶子节点的类型调用不同的子编码器。
     
-    数值编码采用 Base-2 Mantissa-Exponent Split (xVal 机制)：
-      x = M × 2^E  (通过 torch.frexp 在 O(1) 时间分解)
-      M ∈ [0.5, 1.0) 或 (-1.0, -0.5]，x=0 时 M=0
-      V_num = Fourier(M) + Embedding(E)
+    数值编码采用双倍程 C^1 三角平滑插值 (Two-Octave Smooth Mantissa-Exponent Blending)：
+      u = log2(|x| + 2^exponent_min),  e0 = floor(u),  alpha = u - e0 ∈ [0, 1)
+      theta = (pi / 2) * alpha
+      V_num = [cos²(theta)*Fourier(m0) + sin²(theta)*Fourier(m1)]
+            + [cos(theta)*Embedding(e0) + sin(theta)*Embedding(e1)]
+    消除硬 frexp 在 2^k 倍程边界与零点处的断崖跳变，同时严格维持 ‖b‖²=1 有效学习率标定。
     """
     def __init__(self, d_model: int, frozen_lm_dim: int, n_fourier_feats: int, fourier_learnable: bool,
-                 exponent_min: int = -50, exponent_max: int = 49):
+                 exponent_min: int = -50, exponent_max: int = 49,
+                 numeric_path_film: bool = False):
         super().__init__()
+        self.numeric_path_film = numeric_path_film
         
-        # ── 数值型编码：Base-2 科学计数法解构 ──
-        # 尾数编码器（傅里叶特征，M ∈ [-1, 1] 天然归一化）
+        # ── 数值型编码：平滑双倍程尾数 + 正交指数嵌入 ──
         self.mantissa_encoder = FourierFeatureEncoder(
             n_feats=n_fourier_feats, 
             d_model=d_model, 
@@ -63,9 +66,17 @@ class ValueEncoder(nn.Module):
         )
         # 指数嵌入表：从 exponent_min/max 派生 bins 数和 offset
         n_exponent_bins = exponent_max - exponent_min + 1
+        if n_exponent_bins < 2:
+            raise ValueError(f"ValueEncoder requires at least 2 exponent bins, got {n_exponent_bins}")
         self.exponent_embed = nn.Embedding(n_exponent_bins, d_model)
         self.n_exponent_bins = n_exponent_bins
         self.exponent_offset = -exponent_min  # E=0 映射到 index -exponent_min
+        if numeric_path_film:
+            self.numeric_path_film_proj = nn.Linear(d_model, 2 * d_model)
+            nn.init.zeros_(self.numeric_path_film_proj.weight)
+            nn.init.zeros_(self.numeric_path_film_proj.bias)
+        else:
+            self.numeric_path_film_proj = None
         
         # 文本型编码：先用 FrozenLM 得到特征，这里再做线性投影
         self.text_proj = nn.Linear(frozen_lm_dim, d_model)
@@ -76,13 +87,15 @@ class ValueEncoder(nn.Module):
         # 掩码向量
         self.mask_token = nn.Parameter(torch.randn(d_model))
         
-    def forward(self, node_types: list[str], raw_values: list, lm_embeddings: Tensor = None) -> Tensor:
+    def forward(self, node_types: list[str], raw_values: list, lm_embeddings: Tensor = None,
+                path_context: Tensor = None) -> Tensor:
         """
         对一批混合类型的值进行编码。
         node_types: 长度为 N 的列表，如 ["number", "string", "mask", ...]
         raw_values: 长度为 N 的原始值列表，如 [2.1, "TiO2", "[MASK]", ...]
         lm_embeddings: 如果该 batch 中有 string，需在外部先用 FrozenLM 算出 (N_str, lm_dim) 传入。
                        如果没有 string，可传 None。
+        path_context: 可选 (N, d_model) 路径上下文；启用 numeric_path_film 时只调制 number token。
         返回: (N, d_model) 的特征表示
         """
         N = len(node_types)
@@ -114,18 +127,38 @@ class ValueEncoder(nn.Module):
             else:
                 raise ValueError(f"Unknown value type: {t}")
                 
-        # ── 数值型：Base-2 torch.frexp 向量化编码 ──
+        # ── 数值型：双倍程 C^1 三角平滑插值 ──
         if num_indices:
-            raw = torch.tensor(num_vals, dtype=torch.float32, device=device)
-            raw = torch.nan_to_num(raw, nan=0.0, posinf=1e6, neginf=-1e6)
-            m_tensor, e_tensor = torch.frexp(raw)
-            # m_tensor ∈ [0.5, 1.0) 或 (-1.0, -0.5]，x=0 时 m=0
-            # e_tensor 为整数指数，x = m * 2^e
-            e_indices = (e_tensor + self.exponent_offset).clamp(0, self.n_exponent_bins - 1).long()
-            
-            m_emb = self.mantissa_encoder(m_tensor)   # (N_num, d_model) — 傅里叶编码尾数
-            e_emb = self.exponent_embed(e_indices)     # (N_num, d_model) — 查表获取量级
-            out[num_indices] = m_emb + e_emb  # 直接相加，与 pos+token embedding 范式一致
+            raw64 = torch.tensor(num_vals, dtype=torch.float64, device=device)
+            raw64 = torch.nan_to_num(raw64, nan=0.0, posinf=1e6, neginf=-1e6)
+
+            eps = 2.0 ** (-self.exponent_offset)          # 2^exponent_min，防 log2(0)
+            min_e0 = float(-self.exponent_offset)
+            max_e0 = float(self.n_exponent_bins - 2 - self.exponent_offset) + (1.0 - 1e-9)
+            u = torch.log2(raw64.abs() + eps).clamp(min=min_e0, max=max_e0)
+            e0 = torch.floor(u)
+            alpha = (u - e0).to(torch.float32).unsqueeze(-1)  # ∈ [0, 1)
+
+            theta = alpha * (0.5 * torch.pi)
+            c0, s1 = torch.cos(theta), torch.sin(theta)
+            w0, w1 = c0.square(), s1.square()
+
+            m0 = (raw64 * torch.exp2(-e0) * 0.5).to(torch.float32)  # ∈ (-1, 1)
+            m1 = m0 * 0.5                                           # ∈ (-0.5, 0.5)
+            idx0 = (e0.long() + self.exponent_offset).clamp(0, self.n_exponent_bins - 2)
+            idx1 = idx0 + 1
+
+            m_emb = w0 * self.mantissa_encoder(m0) + w1 * self.mantissa_encoder(m1)
+            e_emb = c0 * self.exponent_embed(idx0) + s1 * self.exponent_embed(idx1)
+            num_emb = m_emb + e_emb
+
+            if self.numeric_path_film:
+                if path_context is None:
+                    raise ValueError("numeric_path_film requires path_context.")
+                film_params = self.numeric_path_film_proj(path_context[num_indices])
+                scale_delta, shift = film_params.chunk(2, dim=-1)
+                num_emb = num_emb * (1.0 + torch.tanh(scale_delta)) + shift
+            out[num_indices] = num_emb
             
         if str_indices:
             if lm_embeddings is None:

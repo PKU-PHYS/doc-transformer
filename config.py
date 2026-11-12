@@ -20,12 +20,23 @@ class ModelConfig:
     bias_is_group_fork: bool = True
     bias_first_diff: bool = True
     bias_tree_dist: bool = True
+    bias_same_parent: bool = False
+    bias_shared_group_depth: bool = False
+    bias_same_path_template: bool = True
+    bias_value_type_pair: bool = False
+    # 对 first_diff/tree_dist/shared_group_depth 这类小整数结构层级使用离散 embedding，
+    # 而不是 sinusoidal continuous 投影。默认关闭以保持简洁。
+    bias_discrete_depths: bool = False
+    bias_discrete_depth_bins: int = 128
     
     # 傅里叶特征 (数值编码用)
     n_fourier_feats: int = 64   # 频率数 k，映射后维度为 2k = 128
     fourier_learnable: bool = True # 频率参数是否参与梯度更新
+    # 用 JSON path embedding 对数值 token 做字段条件化 FiLM 调制。
+    # 零初始化，开启时训练初始行为等价于无调制数值编码。
+    numeric_path_film: bool = False
     
-    # 科学计数法解构 (Mantissa-Exponent Split)
+    # 科学计数法解构 (Two-Octave Smooth Mantissa-Exponent Split)
     # 指数嵌入的覆盖范围 (bins = max - min + 1, offset = -min)
     exponent_min: int = -50     # 最小指数 → ~1e-15
     exponent_max: int = 49      # 最大指数 → ~5.6e14
@@ -39,8 +50,12 @@ class ModelConfig:
     # 量级补偿指数: loss *= scale^k
     # =0: 无补偿（大值梯度弱）; =1: 均匀梯度（对齐 MAE）; >1: 偏重大值
     loss_scale_power: float = 0.0
-    # 额外压缩尺度: s·arcsinh(m/s)，=1 默认; >1 进一步放宽
+    # 额外压缩尺度: s·arcsinh(m/s)，=1 通用默认; >1 进一步放宽 (如特定区间任务可设 5.0)
     loss_compression_scale: float = 1.0
+    # 压缩空间中的逐样本数值 loss: "huber" 保持默认, "l1" 直接对齐 MAE
+    numeric_loss: str = "huber"
+    # Huber loss 的 L1/L2 转折点；仅 numeric_loss="huber" 时生效
+    numeric_huber_delta: float = 1.0
     
     # ── 零值分类头 ──
     use_zero_head: bool = False     # 是否启用零值分类头

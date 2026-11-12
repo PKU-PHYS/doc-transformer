@@ -12,3 +12,4 @@ runs/
 data/tabular/cache/
 data/matbench/cache/
 tmp/
+logs/
