@@ -1,3 +1,4 @@
+import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -20,6 +21,10 @@ class DocumentTransformer(nn.Module):
         self.token_embedder = TokenEmbedding(config)
         self.transformer = GlobalTransformer(config)
         self.decode_head = DecodeHead(config)
+
+    def set_target_scaler(self, shift: float, scale: float) -> None:
+        """设置训练集目标分布仿射标定参数 (shift, scale)。"""
+        self.decode_head.set_target_scaler(shift=shift, scale=scale)
 
     def forward(self, 
                 batched_leaves: List[List[LeafNode]], 
@@ -69,85 +74,110 @@ class DocumentTransformer(nn.Module):
                       每个元素是一个 dict: {token_idx: (truth_val, truth_type)}
         """
         device = out.device
-        
-        num_preds = []
+
+        num_reprs = []
         num_targets = []
-        
-        bool_preds = []
+
+        bool_reprs = []
         bool_targets = []
-        
-        str_preds = []
+
+        str_reprs = []
         str_targets = []
-        
-        zero_preds = []
-        
+
         for b, masks in enumerate(target_masks):
             for idx, (truth_val, truth_type) in masks.items():
-                mask_repr = out[b, idx] # (d_model,)
-                
+                mask_repr = out[b, idx]  # (d_model,)
+
                 if truth_type == "number":
-                    pred = self.decode_head.predict_number(mask_repr.unsqueeze(0))
-                    num_preds.append(pred)
+                    num_reprs.append(mask_repr)
                     num_targets.append(float(truth_val))
-                    
-                    # 零值分类预测（独立分支，detach 阻断梯度回流 backbone）
-                    if self.config.use_zero_head:
-                        zero_logit = self.decode_head.predict_is_zero(mask_repr.detach().unsqueeze(0))
-                        zero_preds.append(zero_logit)
-                    
+
                 elif truth_type == "boolean":
-                    pred = self.decode_head.predict_boolean(mask_repr.unsqueeze(0))
-                    bool_preds.append(pred)
+                    bool_reprs.append(mask_repr)
                     bool_targets.append(1.0 if truth_val else 0.0)
-                    
+
                 elif truth_type == "string":
-                    pred = self.decode_head.predict_string(mask_repr.unsqueeze(0))
-                    str_preds.append(pred)
+                    str_reprs.append(mask_repr)
                     str_targets.append(truth_val)
 
         losses = []
         zero_loss_term = torch.tensor(0.0, device=device)
 
-        if num_preds:
-            preds_t = torch.cat(num_preds)
+        if num_reprs:
+            num_reprs_t = torch.stack(num_reprs, dim=0)
             targets_t = torch.tensor(num_targets, dtype=torch.float32, device=device)
-            # 尾数空间 Loss：用真实值的量级 2^E 归一化 pred 和 target
-            # clamp E 到 [E_min, E_max] 控制 scale 范围：
-            #   E_min=0 → 小值/零值 scale=1，不放大梯度
-            #   E_max=4 → 大值 scale≤16，适度归一化
-            _, e_true = torch.frexp(targets_t)
-            e_clamped = e_true.clamp(
-                self.config.loss_exponent_min,
-                self.config.loss_exponent_max,
-            )
-            scale = torch.pow(2.0, e_clamped.float())
-            m_pred = preds_t / scale
-            m_true = targets_t / scale
-            s = self.config.loss_compression_scale
-            k = self.config.loss_scale_power
-            pred_loss_space = torch.arcsinh(m_pred / s) * s
-            true_loss_space = torch.arcsinh(m_true / s) * s
-            if self.config.numeric_loss == "huber":
-                per_sample = F.huber_loss(
-                    pred_loss_space,
-                    true_loss_space,
-                    delta=self.config.numeric_huber_delta,
-                    reduction='none')
-            elif self.config.numeric_loss == "l1":
-                per_sample = F.l1_loss(
-                    pred_loss_space,
-                    true_loss_space,
-                    reduction='none')
+
+            if self.config.numeric_loss == "iqr_l1":
+                z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
+                shift = self.decode_head.target_shift.float()
+                scale_iqr = self.decode_head.target_scale.float()
+                z_true = (targets_t - shift) / scale_iqr
+                per_sample = F.l1_loss(z_preds, z_true, reduction="none")
+                losses.append(per_sample.mean())
+
+            elif self.config.numeric_loss == "iqr_smooth_l1":
+                z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
+                shift = self.decode_head.target_shift.float()
+                scale_iqr = self.decode_head.target_scale.float()
+                z_true = (targets_t - shift) / scale_iqr
+                per_sample = F.smooth_l1_loss(
+                    z_preds, z_true, beta=self.config.iqr_smooth_beta, reduction="none"
+                )
+                losses.append(per_sample.mean())
+
+            elif self.config.numeric_loss == "iqr_robust_l1":
+                z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
+                log_sigma = self.decode_head.predict_log_sigma(num_reprs_t)
+                shift = self.decode_head.target_shift.float()
+                scale_iqr = self.decode_head.target_scale.float()
+                z_true = (targets_t - shift) / scale_iqr
+                per_sample = (
+                    math.sqrt(2.0) * torch.abs(z_preds - z_true) * torch.exp(-log_sigma)
+                    + log_sigma
+                )
+                losses.append(per_sample.mean())
+
+            elif self.config.numeric_loss in ("huber", "l1"):
+                preds_t = self.decode_head.predict_number(num_reprs_t)
+                # 尾数空间 Loss：用真实值的量级 2^E 归一化 pred 和 target
+                # clamp E 到 [E_min, E_max] 控制 scale 范围：
+                #   E_min=0 → 小值/零值 scale=1，不放大梯度
+                #   E_max=4 → 大值 scale≤16，适度归一化
+                _, e_true = torch.frexp(targets_t)
+                e_clamped = e_true.clamp(
+                    self.config.loss_exponent_min,
+                    self.config.loss_exponent_max,
+                )
+                scale = torch.pow(2.0, e_clamped.float())
+                m_pred = preds_t / scale
+                m_true = targets_t / scale
+                s = self.config.loss_compression_scale
+                k = self.config.loss_scale_power
+                pred_loss_space = torch.arcsinh(m_pred / s) * s
+                true_loss_space = torch.arcsinh(m_true / s) * s
+                if self.config.numeric_loss == "huber":
+                    per_sample = F.huber_loss(
+                        pred_loss_space,
+                        true_loss_space,
+                        delta=self.config.numeric_huber_delta,
+                        reduction="none",
+                    )
+                else:
+                    per_sample = F.l1_loss(
+                        pred_loss_space,
+                        true_loss_space,
+                        reduction="none",
+                    )
+                # scale^k 量级补偿：k=0 无补偿, k=1 均匀梯度, k>1 偏重大值
+                if k != 0:
+                    per_sample = per_sample * torch.pow(scale, k)
+                losses.append(per_sample.mean())
             else:
                 raise ValueError(f"Unknown numeric_loss: {self.config.numeric_loss!r}")
-            # scale^k 量级补偿：k=0 无补偿, k=1 均匀梯度, k>1 偏重大值
-            if k != 0:
-                per_sample = per_sample * torch.pow(scale, k)
-            losses.append(per_sample.mean())
-            
-            # ── 零值分类 loss（独立于主 loss，不参与平均）──
-            if self.config.use_zero_head and zero_preds:
-                zero_logits = torch.cat(zero_preds)
+
+            # ── 零值分类 loss（独立于主 loss，detach 阻断梯度回流 backbone）──
+            if self.config.use_zero_head:
+                zero_logits = self.decode_head.predict_is_zero(num_reprs_t.detach())
                 zero_labels = (targets_t.abs() < self.config.zero_threshold).float()
                 # 非零样本加权：惩罚误杀（把非零判为零）
                 sample_weights = torch.where(
@@ -156,19 +186,20 @@ class DocumentTransformer(nn.Module):
                     torch.full_like(zero_labels, self.config.zero_neg_weight),
                 )
                 zero_loss_term = F.binary_cross_entropy_with_logits(
-                    zero_logits, zero_labels, weight=sample_weights, reduction='mean')
-            
-        if bool_preds:
-            preds_t = torch.cat(bool_preds)
+                    zero_logits, zero_labels, weight=sample_weights, reduction="mean"
+                )
+
+        if bool_reprs:
+            preds_t = self.decode_head.predict_boolean(torch.stack(bool_reprs, dim=0))
             targets_t = torch.tensor(bool_targets, dtype=torch.float32, device=device)
-            losses.append(F.binary_cross_entropy_with_logits(preds_t, targets_t, reduction='mean'))
-            
-        if str_preds:
-            preds_t = torch.cat(str_preds) # (N_str, lm_dim)
+            losses.append(F.binary_cross_entropy_with_logits(preds_t, targets_t, reduction="mean"))
+
+        if str_reprs:
+            preds_t = self.decode_head.predict_string(torch.stack(str_reprs, dim=0))  # (N_str, lm_dim)
             with torch.no_grad():
-                targets_t = self.frozen_lm.encode(str_targets) # (N_str, lm_dim)
-            y = torch.ones(len(str_preds), device=device)
-            losses.append(F.cosine_embedding_loss(preds_t, targets_t, y, reduction='mean'))
+                targets_t = self.frozen_lm.encode(str_targets)  # (N_str, lm_dim)
+            y = torch.ones(len(str_reprs), device=device)
+            losses.append(F.cosine_embedding_loss(preds_t, targets_t, y, reduction="mean"))
             
         if losses:
             # ⚠️ 待修:此处对 num/bool/str 三类 loss 做 unweighted mean,

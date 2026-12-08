@@ -39,6 +39,40 @@ from eval import evaluate
 SEED = 42
 
 
+def fit_train_iqr_scaler(dataset):
+    """Fit (median, IQR) strictly on training-split numeric targets (zero val/test leakage)."""
+    import numpy as np
+    if hasattr(dataset, "_all_leaves") and hasattr(dataset, "_target_indices"):
+        vals = [
+            float(leaves[tidx].value)
+            for leaves, tidx in zip(dataset._all_leaves, dataset._target_indices)
+            if 0 <= tidx < len(leaves) and leaves[tidx].value_type == "number"
+        ]
+    elif hasattr(dataset, "loader") and hasattr(dataset.loader, "df") and hasattr(dataset.loader, "target_col"):
+        tcol = dataset.loader.target_col
+        if tcol in getattr(dataset.loader, "numeric_cols", []):
+            vals = [float(v) for v in dataset.loader.df[tcol].dropna().tolist()]
+        else:
+            vals = []
+    else:
+        vals = []
+        for idx in range(len(dataset)):
+            masks = dataset[idx][1]
+            for truth_val, truth_type in masks.values():
+                if truth_type == "number":
+                    vals.append(float(truth_val))
+    if not vals:
+        return 0.0, 1.0, 0
+    arr = np.asarray(vals, dtype=np.float64)
+    med = float(np.median(arr))
+    q75, q25 = np.percentile(arr, [75.0, 25.0])
+    iqr = float(q75 - q25)
+    if iqr <= 1e-12:
+        std = float(np.std(arr))
+        iqr = std if std > 1e-12 else 1.0
+    return med, iqr, len(arr)
+
+
 def set_seed(seed: int):
     """设置所有随机源的种子，确保完全可复现。"""
     random.seed(seed)
@@ -514,6 +548,8 @@ def train_stage(
             test_score = evaluate(model, test_loader, device, metric=eval_metric)
             test_metric_name = f"test_{eval_metric}"
             stage_log.setdefault(test_metric_name, []).append(test_score)
+            if stage_log["best_val_epoch"] == epoch + 1:
+                stage_log["test_at_best_val"] = test_score
             if writer is not None:
                 writer.add_scalar(f"{stage_name}/{test_metric_name}", test_score, epoch + 1)
 
@@ -564,12 +600,21 @@ def train_stage(
     return stage_log, global_step
 
 
+_SKIP_PTH_SAVE = False
+
+
 def save_checkpoint(model, name, checkpoint_dir, log=None,
                     optimizer=None, scheduler=None, scaler=None,
                     epoch=None, best_loss=None, stage_name=None,
                     global_step=None):
     """保存模型 checkpoint，含训练状态以支持 resume。"""
     os.makedirs(checkpoint_dir, exist_ok=True)
+    if _SKIP_PTH_SAVE:
+        if log is not None:
+            log_path = os.path.join(checkpoint_dir, f"{name}_log.json")
+            with open(log_path, "w") as f:
+                json.dump(log, f, indent=2)
+        return
     ckpt_path = os.path.join(checkpoint_dir, f"{name}.pth")
     ckpt = {"model": model.state_dict()}
     if optimizer is not None:
@@ -671,8 +716,14 @@ def main():
     parser.add_argument("--loss-compression-scale", type=float, default=None,
                         help="Override ModelConfig.loss_compression_scale")
     parser.add_argument("--numeric-loss", type=str, default=None,
-                        choices=["huber", "l1"],
+                        choices=["huber", "l1", "iqr_l1", "iqr_smooth_l1", "iqr_robust_l1"],
                         help="Override ModelConfig.numeric_loss")
+    parser.add_argument("--iqr-smooth-beta", type=float, default=None,
+                        help="Override ModelConfig.iqr_smooth_beta (for iqr_smooth_l1)")
+    parser.add_argument("--run-tag", type=str, default=None,
+                        help="Optional short tag appended to checkpoint/run directory name")
+    parser.add_argument("--no-save-ckpt", action="store_true", default=False,
+                        help="Skip writing .pth weights while preserving JSON logs")
     parser.add_argument("--numeric-path-film", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Modulate numeric value embeddings with their JSON path embeddings")
@@ -702,6 +753,8 @@ def main():
                         help="Evaluate train split every N epochs (0 disables train MAE)")
     args = parser.parse_args()
     validate_matbench_args(args, parser)
+    global _SKIP_PTH_SAVE
+    _SKIP_PTH_SAVE = bool(args.no_save_ckpt)
 
     seed = args.seed if args.seed is not None else SEED
     set_seed(seed)
@@ -747,6 +800,8 @@ def main():
         model_config.loss_compression_scale = args.loss_compression_scale
     if args.numeric_loss is not None:
         model_config.numeric_loss = args.numeric_loss
+    if args.iqr_smooth_beta is not None:
+        model_config.iqr_smooth_beta = args.iqr_smooth_beta
     if args.numeric_path_film is not None:
         model_config.numeric_path_film = args.numeric_path_film
     if args.numeric_huber_delta is not None:
@@ -890,8 +945,14 @@ def main():
         from data.matbench.configs import build_cache_tag
         opts_tag = build_cache_tag(dataset_options)
     run_name = f"{timestamp}_{args.dataset}{opts_tag}"
+    if is_matbench:
+        run_name += f"_f{args.matbench_fold}"
+    if model_config.numeric_loss != "huber":
+        run_name += f"_{model_config.numeric_loss}"
     if seed != SEED:
         run_name += f"_seed{seed}"
+    if args.run_tag:
+        run_name += f"_{args.run_tag}"
     if args.resume:
         run_name += "_resumed"
     checkpoint_dir = os.path.join(train_config.checkpoint_dir, run_name)
@@ -949,6 +1010,7 @@ def main():
         f"loss_scale_power={model_config.loss_scale_power}, "
         f"loss_compression_scale={model_config.loss_compression_scale}, "
         f"numeric_loss={model_config.numeric_loss}, "
+        f"iqr_smooth_beta={model_config.iqr_smooth_beta}, "
         f"numeric_path_film={model_config.numeric_path_film}, "
         f"numeric_huber_delta={model_config.numeric_huber_delta}, "
         f"use_zero_head={model_config.use_zero_head}, "
@@ -1002,6 +1064,15 @@ def main():
                 max_tokens=model_config.max_tokens,
             )
 
+        if stage_idx == 0 and model_config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1") and not args.resume:
+            med, iqr, n_fit = fit_train_iqr_scaler(dataset)
+            model.set_target_scaler(shift=med, scale=iqr)
+            print(f"  📏 Train-IQR target scaler (train-only, N={n_fit}): "
+                  f"median={med:.6f}, iqr={iqr:.6f}")
+            run_metadata["target_scaler"] = {"median": med, "iqr": iqr, "n_train": n_fit}
+            with open(metadata_path, "w") as f:
+                json.dump(run_metadata, f, indent=2, sort_keys=True)
+
         stage_name = f"{args.dataset}_{stage_cfg.name}"
         log, global_step = train_stage(
             model=model,
@@ -1039,9 +1110,14 @@ def main():
     print(f"  Training Complete!")
     print(f"{'='*70}")
     for name, log in all_logs.items():
+        extra_val = ""
+        if log.get("best_val_epoch", 0) > 0:
+            extra_val = f" | best_val={log['best_val_metric']:.5f}@E{log['best_val_epoch']}"
+            if "test_at_best_val" in log:
+                extra_val += f" (passive_test={log['test_at_best_val']:.5f})"
         print(f"  {log['stage']:25s} | "
               f"epochs={log['stopped_at_epoch']:3d} | "
-              f"best_loss={log['best_loss']:.6f} | {log['reason']}")
+              f"best_loss={log['best_loss']:.6f}{extra_val} | {log['reason']}")
     print(f"{'='*70}\n")
 
     writer.close()

@@ -178,8 +178,10 @@ class MatbenchDataset(Dataset):
             "all_structural_bias": self._all_structural_bias,
             "n_truncated": self._n_truncated,
         }
-        with open(cache_path, "wb") as f:
+        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
+        with open(tmp_path, "wb") as f:
             pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cache_path)
         size_mb = cache_path.stat().st_size / 1024 / 1024
         print(f"    💾 Cached: {cache_path.name} ({size_mb:.1f} MB)")
 

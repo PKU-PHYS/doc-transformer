@@ -9,8 +9,9 @@ class DecodeHead(nn.Module):
     """
     def __init__(self, config: ModelConfig):
         super().__init__()
+        self.config = config
         
-        # 数值预测：输出 1 维标量
+        # 数值预测：输出 1 维标量（启用 IQR 标准化时输出 z_hat，否则直接输出物理量 y_hat）
         self.num_head = nn.Linear(config.d_model, 1)
         nn.init.normal_(self.num_head.weight, std=0.001)
         nn.init.constant_(self.num_head.bias, 0.0)
@@ -27,13 +28,52 @@ class DecodeHead(nn.Module):
         self.zero_head = nn.Linear(config.d_model, 1)
         nn.init.normal_(self.zero_head.weight, std=0.01)
         nn.init.constant_(self.zero_head.bias, 0.0)
-        
+
+        # 训练集目标分布仿射标定参数（默认 shift=0, scale=1 退化为恒等映射；随 state_dict 自动保存/恢复）
+        self.register_buffer("target_shift", torch.tensor(0.0, dtype=torch.float32))
+        self.register_buffer("target_scale", torch.tensor(1.0, dtype=torch.float32))
+
+        # 异方差偶然不确定度头（仅 iqr_robust_l1 时初始化，保证其他模式 RNG 完全一致）
+        if config.numeric_loss == "iqr_robust_l1":
+            self.log_sigma_head = nn.Linear(config.d_model, 1)
+            nn.init.normal_(self.log_sigma_head.weight, std=0.001)
+            nn.init.constant_(self.log_sigma_head.bias, 0.0)
+        else:
+            self.log_sigma_head = None
+
+    def set_target_scaler(self, shift: float, scale: float) -> None:
+        scale_f = float(scale)
+        if scale_f <= 0.0:
+            raise ValueError(f"target_scale must be positive, got {scale_f}")
+        self.target_shift.fill_(float(shift))
+        self.target_scale.fill_(scale_f)
+
+    def predict_number_normalized(self, x_mask: Tensor) -> Tensor:
+        """
+        x_mask: (N_mask, d_model)
+        返回标准化空间标量 z_hat: (N_mask,) (FP32)
+        """
+        with torch.amp.autocast("cuda", enabled=False):
+            return self.num_head(x_mask.float()).squeeze(-1)
+
+    def predict_log_sigma(self, x_mask: Tensor) -> Tensor:
+        """
+        x_mask: (N_mask, d_model)
+        返回截断后的异方差对数尺度 log_sigma: (N_mask,) (FP32)
+        """
+        if self.log_sigma_head is None:
+            raise RuntimeError("log_sigma_head requires config.numeric_loss == 'iqr_robust_l1'")
+        with torch.amp.autocast("cuda", enabled=False):
+            raw = self.log_sigma_head(x_mask.float()).squeeze(-1)
+            return raw.clamp(self.config.robust_log_sigma_min, self.config.robust_log_sigma_max)
+
     def predict_number(self, x_mask: Tensor) -> Tensor:
         """
         x_mask: (N_mask, d_model)
-        返回: (N_mask,)
+        返回原物理空间预测值 y_hat: (N_mask,) (FP32)
         """
-        return self.num_head(x_mask).squeeze(-1)
+        z_hat = self.predict_number_normalized(x_mask)
+        return self.target_shift.float() + self.target_scale.float() * z_hat
         
     def predict_boolean(self, x_mask: Tensor) -> Tensor:
         """

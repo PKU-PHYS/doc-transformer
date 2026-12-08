@@ -67,38 +67,50 @@ class TokenEmbedding(nn.Module):
             unique_embs = None
             text_to_idx = {}
 
-        # ── 第二步：路径编码 — 全量批构建，零逐元素 CUDA 操作 ──
-        lm_dim = frozen_lm.dim()
-        max_path_len = max(len(l.path) for l in leaves) if leaves else 0
-        
-        types_data = []
+        # ── 第二步：对 batch 内唯一 (path, path_types) 去重后运行一次 GRUPathEncoder ──
+        # GRUPathEncoder 无 dropout，对唯一路径跑一次再按索引广播与逐叶重复计算严格数学等价
+        unique_paths = []
+        path_key_to_idx = {}
+        leaf_to_path_idx = []
         for leaf in leaves:
-            L = len(leaf.path_types)
-            types_data.extend(leaf.path_types)
-            types_data.extend([0] * (max_path_len - L))  # padding
-        
-        path_types = torch.tensor(types_data, dtype=torch.long, device=device
-                                  ).reshape(N, max_path_len)
-        
-        lens_data = [len(leaf.path) for leaf in leaves]
-        valid_lens = torch.tensor(lens_data, dtype=torch.long, device=device)
-        
+            key = (tuple(leaf.path), tuple(leaf.path_types))
+            u_idx = path_key_to_idx.get(key)
+            if u_idx is None:
+                u_idx = len(unique_paths)
+                path_key_to_idx[key] = u_idx
+                unique_paths.append(key)
+            leaf_to_path_idx.append(u_idx)
+
+        U = len(unique_paths)
+        lm_dim = frozen_lm.dim()
+        max_path_len = max((len(p) for p, _ in unique_paths), default=0)
+
+        types_data = []
+        lens_data = []
         row_indices = []
         col_indices = []
         emb_indices = []
-        
-        for i, leaf in enumerate(leaves):
-            for j, text in enumerate(leaf.path):
-                row_indices.append(i)
+        for u_idx, (p_texts, p_types) in enumerate(unique_paths):
+            L = len(p_types)
+            lens_data.append(L)
+            types_data.extend(p_types)
+            types_data.extend([0] * (max_path_len - L))  # padding
+            for j, text in enumerate(p_texts):
+                row_indices.append(u_idx)
                 col_indices.append(j)
                 emb_indices.append(text_to_idx[text])
-        
-        path_text_embs = torch.zeros(N, max_path_len, lm_dim, device=device)
+
+        path_types = torch.tensor(types_data, dtype=torch.long, device=device
+                                  ).reshape(U, max_path_len)
+        valid_lens = torch.tensor(lens_data, dtype=torch.long, device=device)
+        path_text_embs = torch.zeros(U, max_path_len, lm_dim, device=device)
         if row_indices:
             path_text_embs[row_indices, col_indices] = unique_embs[emb_indices]
-        
-        path_depths = torch.zeros(N, max_path_len, dtype=torch.long, device=device)
-        path_embs = self.path_encoder(path_text_embs, path_depths, path_types, valid_lens)
+
+        path_depths = torch.zeros(U, max_path_len, dtype=torch.long, device=device)
+        unique_path_embs = self.path_encoder(path_text_embs, path_depths, path_types, valid_lens)
+        leaf_path_idx_t = torch.tensor(leaf_to_path_idx, dtype=torch.long, device=device)
+        path_embs = unique_path_embs[leaf_path_idx_t]
 
         # ── 第三步：值编码 ──
         if str_values:

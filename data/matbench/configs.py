@@ -115,6 +115,15 @@ _MATBENCH_OPTIONS = [
     ("--add-mean-bonds",   {"action": argparse.BooleanOptionalAction, "default": None,
                             "help": "[Matbench] Add per-element-pair mean bond distance (bonds_stats)"},
      "add_mean_bonds"),
+    ("--add-comp-angles",  {"action": argparse.BooleanOptionalAction, "default": None,
+                            "help": "[Matbench] Add per-element coordination & bond-angle stats to composition"},
+     "add_comp_angles"),
+    ("--add-bond-stats",   {"action": argparse.BooleanOptionalAction, "default": None,
+                            "help": "[Matbench] Add std/min/max bond distances to bonds_stats (requires --add-mean-bonds)"},
+     "add_bond_stats"),
+    ("--add-rich-element-props", {"action": argparse.BooleanOptionalAction, "default": None,
+                                  "help": "[Matbench] Add periodic-table constants (Z, row, group, mendeleev, radius, molar_vol, valence s/p/d/f, en, ie, ea)"},
+     "add_rich_element_props"),
 ]
 
 # option_key → cache_tag 后缀
@@ -133,6 +142,9 @@ _OPTION_CACHE_TAGS = {
     "add_comp_ewald_stats": "_cewalds",
     "add_comp_nn_stats": "_cnns",
     "add_mean_bonds": "_mbonds",
+    "add_comp_angles": "_cangles",
+    "add_bond_stats": "_bstats",
+    "add_rich_element_props": "_relprops",
 }
 
 
@@ -141,6 +153,7 @@ _OPTION_CACHE_TAGS = {
 _OPTION_DEPENDENCIES = {
     "add_comp_ewald_stats": "add_comp_ewald",
     "add_comp_nn_stats": "add_comp_nn",
+    "add_bond_stats": "add_mean_bonds",
 }
 
 

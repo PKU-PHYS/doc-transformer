@@ -52,28 +52,30 @@ def evaluate(model, test_loader, device, metric="mae"):
                 t_fwd += time.time() - t1
 
                 t2 = time.time()
+                mask_reprs = []
+                true_vals = []
                 for sample_idx in range(len(batched_leaves)):
                     masks = batched_masks[sample_idx]
                     for mask_pos, (true_val, val_type) in masks.items():
                         if val_type == "number":
-                            mask_repr = out[sample_idx, mask_pos].unsqueeze(0)
-                            pred_val = model.decode_head.predict_number(mask_repr).item()
-                            true_float = float(true_val)
-
-                            # 零值分类头：logit > 0 (sigmoid > 0.5) → 直接输出 0
-                            if model.config.use_zero_head:
-                                zero_logit = model.decode_head.predict_is_zero(mask_repr).item()
-                                if zero_logit > 0:
-                                    pred_val = 0.0
-
-                            if metric == "mae":
-                                errors.append(abs(pred_val - true_float))
-                            elif metric == "rmse":
-                                errors.append((pred_val - true_float) ** 2)
+                            mask_reprs.append(out[sample_idx, mask_pos])
+                            true_vals.append(float(true_val))
                         else:
                             raise NotImplementedError(
                                 f"evaluate() only supports number masks; got val_type={val_type!r}"
                             )
+                if mask_reprs:
+                    repr_batch = torch.stack(mask_reprs, dim=0)
+                    preds_batch = model.decode_head.predict_number(repr_batch)
+                    # 零值分类头：logit > 0 (sigmoid > 0.5) → 直接输出 0
+                    if model.config.use_zero_head:
+                        zero_logits = model.decode_head.predict_is_zero(repr_batch)
+                        preds_batch = torch.where(zero_logits > 0, torch.zeros_like(preds_batch), preds_batch)
+                    preds_list = preds_batch.cpu().tolist()
+                    if metric == "mae":
+                        errors.extend(abs(p - t) for p, t in zip(preds_list, true_vals))
+                    elif metric == "rmse":
+                        errors.extend((p - t) ** 2 for p, t in zip(preds_list, true_vals))
                 t_pred += time.time() - t2
 
                 n_batches += 1

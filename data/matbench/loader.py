@@ -11,6 +11,7 @@ Matbench 数据加载器 — 将 pymatgen Structure 转为嵌套 JSON。
 import hashlib
 import json
 import math
+import os
 import random
 import warnings
 import numpy as np
@@ -28,6 +29,52 @@ from data.matbench.splits import (
 # §1  Structure → JSON 转换
 # ═══════════════════════════════════════════════════════════════
 
+_RICH_ELEM_CACHE = {}
+
+
+def _get_rich_element_props(elem_sym: str) -> dict:
+    """返回周期表物理常数（带进程内缓存）。"""
+    cached = _RICH_ELEM_CACHE.get(elem_sym)
+    if cached is not None:
+        return cached
+    import re
+    from pymatgen.core import Element as _Element
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        el = _Element(elem_sym)
+        rad = el.atomic_radius if el.atomic_radius is not None else el.atomic_radius_calculated
+        mv = el.molar_volume
+    es = el.electronic_structure or ""
+    # Parse outer valence shell orbital counts (e.g. "[Xe].4f14.5d10.6s2.6p3")
+    val_counts = {"s": 0, "p": 0, "d": 0, "f": 0}
+    for m in re.finditer(r"\d+([spdf])(\d+)", es):
+        orb, cnt = m.group(1), int(m.group(2))
+        val_counts[orb] = cnt  # takes highest principal quantum number present after noble core
+    props = {
+        "Z": int(el.Z),
+        "row": int(el.row),
+        "group": int(el.group),
+    }
+    if el.mendeleev_no is not None:
+        props["mend"] = round(float(el.mendeleev_no), 1)
+    if rad is not None:
+        props["rad"] = round(float(rad), 3)
+    if mv is not None:
+        props["mvol"] = round(float(mv), 2)
+    if el.X is not None:
+        props["en"] = round(float(el.X), 2)
+    if el.ionization_energy is not None:
+        props["ie"] = round(float(el.ionization_energy), 2)
+    if el.electron_affinity is not None:
+        props["ea"] = round(float(el.electron_affinity), 2)
+    props["val_s"] = val_counts["s"]
+    props["val_p"] = val_counts["p"]
+    props["val_d"] = val_counts["d"]
+    props["val_f"] = val_counts["f"]
+    _RICH_ELEM_CACHE[elem_sym] = props
+    return props
+
+
 def structure_to_json(structure, target_val: Optional[float] = None,
                       max_tokens: int = 256,
                       add_angles: bool = False,
@@ -44,7 +91,10 @@ def structure_to_json(structure, target_val: Optional[float] = None,
                       add_comp_nn: bool = False,
                       add_comp_ewald_stats: bool = False,
                       add_comp_nn_stats: bool = False,
-                      add_mean_bonds: bool = False) -> dict:
+                      add_mean_bonds: bool = False,
+                      add_comp_angles: bool = False,
+                      add_bond_stats: bool = False,
+                      add_rich_element_props: bool = False) -> dict:
     """
     将 pymatgen Structure 转为精简嵌套 JSON。
 
@@ -94,11 +144,13 @@ def structure_to_json(structure, target_val: Optional[float] = None,
     if add_nn_stats:
         fixed_overhead += 2  # nn_min(1) + nn_mean(1)
     n_unique = len(set(str(site.specie) for site in structure))
-    if add_composition or add_element_props or add_comp_ewald or add_comp_nn:
+    if add_composition or add_element_props or add_rich_element_props or add_comp_ewald or add_comp_nn or add_comp_angles:
         tokens_per_elem = 1  # element
         if add_composition:
             tokens_per_elem += 1  # ratio
-        if add_element_props:
+        if add_rich_element_props:
+            tokens_per_elem += 13
+        elif add_element_props:
             tokens_per_elem += 3  # en + ie + ea
         if add_comp_ewald:
             tokens_per_elem += 1  # ewald
@@ -108,10 +160,12 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             tokens_per_elem += 1  # nn
         if add_comp_nn_stats:
             tokens_per_elem += 3  # nn_std + nn_min + nn_max
+        if add_comp_angles:
+            tokens_per_elem += 5  # cn + cn_std + angle_mean + angle_min + angle_std
         fixed_overhead += n_unique * tokens_per_elem
     if add_mean_bonds:
         n_pairs = n_unique * (n_unique + 1) // 2
-        fixed_overhead += n_pairs * 3  # elements(2) + dist(1) per pair
+        fixed_overhead += n_pairs * (6 if add_bond_stats else 3)
 
     # Bonds 保底：先预留 bonds 预算
     bonds_budget = max_bonds * tokens_per_bond if add_bonds else 0
@@ -128,7 +182,7 @@ def structure_to_json(structure, target_val: Optional[float] = None,
 
     # ── Step 2: 构建 sites 数据 ──
     angle_info = None
-    if add_angles and len(structure) > 1:
+    if (add_angles or add_comp_angles) and len(structure) > 1:
         angle_info = _compute_angle_info(structure)
 
     ewald_energies = None
@@ -146,8 +200,8 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             "z": round(float(frac[2]), 6),
         }
 
-        # 添加配位统计
-        if angle_info is not None and site_idx in angle_info:
+        # 添加 per-site 配位统计（仅 add_angles 时写入 sites，add_comp_angles 聚合到 composition）
+        if add_angles and angle_info is not None and site_idx in angle_info:
             info = angle_info[site_idx]
             site_dict["cn"] = info["cn"]
             site_dict["avg_angle"] = info["avg_angle"]
@@ -224,7 +278,7 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             doc["bonds"] = _compute_bonds(structure, effective_max_bonds)
 
     # 组成信息 — per-unique-element（比例 + 物理属性 + Ewald 均值 + NN 均值 合并）
-    if add_composition or add_element_props or add_comp_ewald or add_comp_nn:
+    if add_composition or add_element_props or add_rich_element_props or add_comp_ewald or add_comp_nn or add_comp_angles:
         from collections import Counter, defaultdict
         elem_counts = Counter(str(site.specie) for site in structure)
         total = sum(elem_counts.values())
@@ -294,7 +348,9 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             entry = {"element": elem}
             if add_composition:
                 entry["ratio"] = round(count / total, 4)
-            if add_element_props:
+            if add_rich_element_props:
+                entry.update(_get_rich_element_props(elem))
+            elif add_element_props:
                 from pymatgen.core import Element as _Element
                 el = _Element(elem)
                 if el.X is not None:
@@ -321,12 +377,23 @@ def structure_to_json(structure, target_val: Optional[float] = None,
                     entry["nn_max"] = stats["max"]
                 else:
                     entry["nn"] = nn_by_elem[elem]
+            if add_comp_angles and angle_info:
+                cns = [angle_info[si]["cn"] for si, st in enumerate(structure) if str(st.specie) == elem and si in angle_info]
+                avgs = [angle_info[si]["avg_angle"] for si, st in enumerate(structure) if str(st.specie) == elem and si in angle_info and angle_info[si]["cn"] >= 2]
+                mins = [angle_info[si]["min_angle"] for si, st in enumerate(structure) if str(st.specie) == elem and si in angle_info and angle_info[si]["cn"] >= 2]
+                if cns:
+                    entry["cn"] = round(float(np.mean(cns)), 3)
+                    entry["cn_std"] = round(float(np.std(cns)), 3)
+                if avgs:
+                    entry["angle_mean"] = round(float(np.mean(avgs)), 2)
+                    entry["angle_min"] = round(float(np.min(mins)), 2)
+                    entry["angle_std"] = round(float(np.std(avgs)), 2)
             comp_list.append(entry)
         doc["composition"] = comp_list
 
-    # 元素对平均键距
+    # 元素对平均键距 (+ 可选畸变统计 std/min/max)
     if add_mean_bonds and len(structure) > 1:
-        doc["bonds_stats"] = _compute_mean_bonds(structure)
+        doc["bonds_stats"] = _compute_mean_bonds(structure, include_stats=add_bond_stats)
 
     if target_val is not None:
         doc["target"] = round(float(target_val), 6)
@@ -516,7 +583,7 @@ def _compute_bonds(structure, max_bonds: int) -> List[dict]:
     return bonds
 
 
-def _compute_mean_bonds(structure, cutoff_factor: float = 1.3) -> List[dict]:
+def _compute_mean_bonds(structure, cutoff_factor: float = 1.3, include_stats: bool = False) -> List[dict]:
     """
     计算每对元素之间的平均配位键距。
 
@@ -561,10 +628,15 @@ def _compute_mean_bonds(structure, cutoff_factor: float = 1.3) -> List[dict]:
     # 按平均距离排序输出
     result = []
     for (e1, e2), dists in pair_dists.items():
-        result.append({
+        item = {
             "elements": [e1, e2],
             "dist": round(float(np.mean(dists)), 4),
-        })
+        }
+        if include_stats:
+            item["dist_std"] = round(float(np.std(dists)), 4)
+            item["dist_min"] = round(float(np.min(dists)), 4)
+            item["dist_max"] = round(float(np.max(dists)), 4)
+        result.append(item)
     result.sort(key=lambda x: x["dist"])
     return result
 
@@ -686,6 +758,9 @@ class MatbenchLoader:
         add_comp_ewald_stats = opts.get("add_comp_ewald_stats", False)
         add_comp_nn_stats = opts.get("add_comp_nn_stats", False)
         add_mean_bonds = opts.get("add_mean_bonds", False)
+        add_comp_angles = opts.get("add_comp_angles", False)
+        add_bond_stats = opts.get("add_bond_stats", False)
+        add_rich_element_props = opts.get("add_rich_element_props", False)
 
         # ── 尝试加载缓存 ──
         cache_path = self._cache_path(task_name, max_tokens, add_angles,
@@ -697,7 +772,10 @@ class MatbenchLoader:
                                       add_comp_ewald_stats, add_comp_nn_stats,
                                       add_mean_bonds, seed,
                                       split_strategy, fold, val_ratio, test_ratio,
-                                      include_test_targets)
+                                      include_test_targets,
+                                      add_comp_angles=add_comp_angles,
+                                      add_bond_stats=add_bond_stats,
+                                      add_rich_element_props=add_rich_element_props)
         if cache_path.exists():
             print(f"  💾 Loading cached data: {cache_path}")
             import pickle
@@ -746,6 +824,12 @@ class MatbenchLoader:
             extras.append("add_comp_nn_stats")
         if add_mean_bonds:
             extras.append("add_mean_bonds")
+        if add_comp_angles:
+            extras.append("add_comp_angles")
+        if add_bond_stats:
+            extras.append("add_bond_stats")
+        if add_rich_element_props:
+            extras.append("add_rich_element_props")
         extras_msg = f", {', '.join(extras)}" if extras else ""
         print(f"  ⏳ Converting structures to JSON "
               f"(max_tokens={max_tokens}{extras_msg})...")
@@ -777,6 +861,9 @@ class MatbenchLoader:
                 add_comp_ewald_stats=add_comp_ewald_stats,
                 add_comp_nn_stats=add_comp_nn_stats,
                 add_mean_bonds=add_mean_bonds,
+                add_comp_angles=add_comp_angles,
+                add_bond_stats=add_bond_stats,
+                add_rich_element_props=add_rich_element_props,
             )
 
         import os
@@ -838,7 +925,10 @@ class MatbenchLoader:
                     add_comp_ewald_stats, add_comp_nn_stats,
                     add_mean_bonds, seed,
                     split_strategy, fold, val_ratio, test_ratio,
-                    include_test_targets):
+                    include_test_targets,
+                    add_comp_angles: bool = False,
+                    add_bond_stats: bool = False,
+                    add_rich_element_props: bool = False):
         """生成缓存文件路径（包含所有影响数据内容的参数）。"""
         import pathlib
         cache_dir = pathlib.Path(__file__).parent / "cache"
@@ -856,6 +946,9 @@ class MatbenchLoader:
         cewalds_tag = "_cewalds" if add_comp_ewald_stats else ""
         cnns_tag = "_cnns" if add_comp_nn_stats else ""
         mbonds_tag = "_mbonds" if add_mean_bonds else ""
+        cangles_tag = "_cangles" if add_comp_angles else ""
+        bstats_tag = "_bstats" if add_bond_stats else ""
+        relprops_tag = "_relprops" if add_rich_element_props else ""
         if split_strategy == "official":
             split_tag = f"_official_f{fold}_val{val_ratio:g}"
         elif split_strategy == "random":
@@ -863,7 +956,7 @@ class MatbenchLoader:
         else:
             raise ValueError(f"Unknown split_strategy={split_strategy!r}")
         test_target_tag = "_testtargets" if include_test_targets else "_blindtest"
-        return cache_dir / f"{task_name}_t{max_tokens}{angles_tag}{bonds_tag}{comp_tag}{dropcoords_tag}{ewald_tag}{elprops_tag}{comp_ewald_tag}{sg_tag}{dens_tag}{nn_tag}{cnn_tag}{cewalds_tag}{cnns_tag}{mbonds_tag}{split_tag}{test_target_tag}_seed{seed}.pkl"
+        return cache_dir / f"{task_name}_t{max_tokens}{angles_tag}{bonds_tag}{comp_tag}{dropcoords_tag}{ewald_tag}{elprops_tag}{comp_ewald_tag}{sg_tag}{dens_tag}{nn_tag}{cnn_tag}{cewalds_tag}{cnns_tag}{mbonds_tag}{cangles_tag}{bstats_tag}{relprops_tag}{split_tag}{test_target_tag}_seed{seed}.pkl"
 
     def _split_docs(self, df, docs, target_col, test_ratio: float, seed: int):
         """Populate train_docs/val_docs/test_docs with no test leakage."""
@@ -944,8 +1037,10 @@ class MatbenchLoader:
             "test_docs": self.test_docs,
             "split_metadata": getattr(self, "split_metadata", {}),
         }
-        with open(cache_path, "wb") as f:
+        tmp_path = cache_path.with_name(f"{cache_path.name}.tmp.{os.getpid()}")
+        with open(tmp_path, "wb") as f:
             pickle.dump(data, f, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_path, cache_path)
         size_mb = cache_path.stat().st_size / 1024 / 1024
         print(f"  💾 Cached to {cache_path} ({size_mb:.1f} MB)")
 

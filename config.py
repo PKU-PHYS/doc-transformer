@@ -52,10 +52,19 @@ class ModelConfig:
     loss_scale_power: float = 0.0
     # 额外压缩尺度: s·arcsinh(m/s)，=1 通用默认; >1 进一步放宽 (如特定区间任务可设 5.0)
     loss_compression_scale: float = 1.0
-    # 压缩空间中的逐样本数值 loss: "huber" 保持默认, "l1" 直接对齐 MAE
+    # 逐样本数值 loss:
+    #   "huber" / "l1": frexp + arcsinh 压缩空间 loss
+    #   "iqr_l1": 训练集 median/IQR 标准化空间上的纯 L1 loss (零超参、尺度不变、无 Jensen 偏置)
+    #   "iqr_smooth_l1": 训练集 median/IQR 标准化空间上的 Smooth-L1 loss (零点附近二次平滑、外围严格 L1)
+    #   "iqr_robust_l1": 训练集 median/IQR 标准化空间上的 Laplace 异方差鲁棒 L1 loss
     numeric_loss: str = "huber"
     # Huber loss 的 L1/L2 转折点；仅 numeric_loss="huber" 时生效
     numeric_huber_delta: float = 1.0
+    # iqr_smooth_l1 在标准化空间 z 上的平滑转折半径 (默认 0.02 IQR，>98% 区间严格等价纯 L1)
+    iqr_smooth_beta: float = 0.02
+    # iqr_robust_l1 的 log_sigma 截断范围
+    robust_log_sigma_min: float = -6.0
+    robust_log_sigma_max: float = 4.0
     
     # ── 零值分类头 ──
     use_zero_head: bool = False     # 是否启用零值分类头
