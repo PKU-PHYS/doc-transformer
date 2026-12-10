@@ -31,6 +31,10 @@ class DocumentTransformer(nn.Module):
         """设置训练集目标分布仿射标定参数 (shift, scale)。"""
         self.decode_head.set_target_scaler(shift=shift, scale=scale)
 
+    def set_target_mode(self, mode_value: float, mode_fraction: float) -> None:
+        """设置训练集经验众数统计量（仅用于 quantile_crps 自动众数栏栅，严格无验证/测试泄露）。"""
+        self.decode_head.set_target_mode(mode_value=mode_value, mode_fraction=mode_fraction)
+
     def set_hl_gauss_bounds(self, u_min: float, u_max: float) -> None:
         """设置辅助 HL-Gauss 分桶边界（asinh(z) 空间，仅训练集拟合）。"""
         self.decode_head.set_hl_gauss_bounds(u_min=u_min, u_max=u_max)
@@ -215,7 +219,19 @@ class DocumentTransformer(nn.Module):
                 if all(b < len(mpos_list) and idx == mpos_list[b] for b, idx in num_batch_indices):
                     mk_reprs = torch.stack([all_mk[b] for b, _ in num_batch_indices], dim=0)  # (N, K, D)
 
-            if self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1"):
+            if self.config.numeric_loss == "quantile_crps":
+                if mk_reprs is not None:
+                    num_loss = self.decode_head.compute_quantile_crps_loss(
+                        mk_reprs, targets_t, is_multiquery=True
+                    )
+                else:
+                    num_loss = self.decode_head.compute_quantile_crps_loss(
+                        num_reprs_t, targets_t, is_multiquery=False
+                    )
+                losses.append(num_loss)
+                loss_weights.append(len(num_reprs))
+
+            elif self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1"):
                 shift = self.decode_head.target_shift.float()
                 scale_iqr = self.decode_head.target_scale.float()
                 z_true = (targets_t - shift) / scale_iqr
@@ -356,6 +372,10 @@ class DocumentTransformer(nn.Module):
             mpos_list, all_mk = self._last_multi_mask_state
             if all(b < len(mpos_list) and pos == mpos_list[b] for b, pos in sample_mask_pairs):
                 mk_batch = torch.stack([all_mk[b] for b, _ in sample_mask_pairs], dim=0)
+                if self.config.numeric_loss == "quantile_crps":
+                    return self.decode_head.predict_number_quantile_crps(mk_batch, is_multiquery=True)
                 return self.decode_head.predict_number_multiquery(mk_batch)
         repr_batch = torch.stack([out[b, pos] for b, pos in sample_mask_pairs], dim=0)
+        if self.config.numeric_loss == "quantile_crps":
+            return self.decode_head.predict_number_quantile_crps(repr_batch, is_multiquery=False)
         return self.decode_head.predict_number(repr_batch)

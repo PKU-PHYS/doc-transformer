@@ -78,6 +78,21 @@ def fit_train_iqr_scaler(dataset):
     return med, iqr, len(arr)
 
 
+def fit_train_empirical_mode(dataset):
+    """Detect the dominant exact empirical point-mass mode strictly on training targets."""
+    import numpy as np
+    vals = _extract_train_numeric_targets(dataset)
+    if not vals:
+        return 0.0, 0.0
+    arr = np.asarray(vals, dtype=np.float64)
+    rounded = np.round(arr, decimals=9)
+    uniq, counts = np.unique(rounded, return_counts=True)
+    top_idx = int(np.argmax(counts))
+    mode_val = float(uniq[top_idx])
+    mode_frac = float(counts[top_idx]) / float(len(arr))
+    return mode_val, mode_frac
+
+
 def fit_train_hl_gauss_bounds(dataset, med: float, iqr: float):
     """Fit HL-Gauss asinh(z) bin bounds strictly on training-split numeric targets."""
     import numpy as np
@@ -1051,10 +1066,12 @@ def main():
     parser.add_argument("--loss-compression-scale", type=float, default=None,
                         help="Override ModelConfig.loss_compression_scale")
     parser.add_argument("--numeric-loss", type=str, default=None,
-                        choices=["huber", "l1", "iqr_l1", "iqr_smooth_l1", "iqr_robust_l1"],
+                        choices=["huber", "l1", "iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps"],
                         help="Override ModelConfig.numeric_loss")
     parser.add_argument("--iqr-smooth-beta", type=float, default=None,
-                        help="Override ModelConfig.iqr_smooth_beta (for iqr_smooth_l1)")
+                        help="Override ModelConfig.iqr_smooth_beta (for iqr_smooth_l1 / quantile_crps)")
+    parser.add_argument("--quantile-mode-weight", type=float, default=None,
+                        help="Override ModelConfig.quantile_mode_weight (for quantile_crps)")
     parser.add_argument("--run-tag", type=str, default=None,
                         help="Optional short tag appended to checkpoint/run directory name")
     parser.add_argument("--no-save-ckpt", action="store_true", default=False,
@@ -1221,6 +1238,8 @@ def main():
         model_config.numeric_loss = args.numeric_loss
     if args.iqr_smooth_beta is not None:
         model_config.iqr_smooth_beta = args.iqr_smooth_beta
+    if args.quantile_mode_weight is not None:
+        model_config.quantile_mode_weight = args.quantile_mode_weight
     if args.numeric_path_film is not None:
         model_config.numeric_path_film = args.numeric_path_film
     if args.numeric_huber_delta is not None:
@@ -1483,12 +1502,25 @@ def main():
                 max_tokens=model_config.max_tokens,
             )
 
-        if stage_idx == 0 and model_config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1") and not args.resume:
+        if stage_idx == 0 and model_config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps") and not args.resume:
             med, iqr, n_fit = fit_train_iqr_scaler(dataset)
             model.set_target_scaler(shift=med, scale=iqr)
             print(f"  📏 Train-IQR target scaler (train-only, N={n_fit}): "
                   f"median={med:.6f}, iqr={iqr:.6f}")
             run_metadata["target_scaler"] = {"median": med, "iqr": iqr, "n_train": n_fit}
+            if model_config.numeric_loss == "quantile_crps":
+                mode_val, mode_frac = fit_train_empirical_mode(dataset)
+                model.set_target_mode(mode_val, mode_frac)
+                mode_active = bool(model.decode_head.mode_active.item())
+                print(
+                    f"  🎯 Train-only empirical mode (M={model_config.quantile_num_levels} quantiles): "
+                    f"mode={mode_val:.6f}, mass={100.0*mode_frac:.2f}% -> hurdle_active={mode_active}"
+                )
+                run_metadata["target_mode"] = {
+                    "mode_value": mode_val,
+                    "mode_fraction": mode_frac,
+                    "hurdle_active": mode_active,
+                }
             if model_config.hl_gauss_weight > 0.0:
                 u_min, u_max = fit_train_hl_gauss_bounds(dataset, med, iqr)
                 model.set_hl_gauss_bounds(u_min, u_max)

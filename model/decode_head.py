@@ -114,12 +114,79 @@ class DecodeHead(nn.Module):
             self.multi_mask_b = None
             self.multi_mask_mlp_out = None
 
+        # 中位数锚定单调分位数 CRPS + 通用经验众数点质量混合栏栅（仅 numeric_loss == "quantile_crps" 初始化）
+        if config.numeric_loss == "quantile_crps":
+            m_q = int(config.quantile_num_levels)
+            if m_q < 3 or m_q % 2 == 0:
+                raise ValueError(f"quantile_num_levels must be an odd integer >= 3, got {m_q}")
+            self.quantile_m = m_q
+            self.quantile_half = (m_q - 1) // 2
+            self.quantile_beta = float(config.quantile_softplus_beta)
+            taus = (torch.arange(m_q, dtype=torch.float32) + 0.5) / float(m_q)
+            self.register_buffer("quantile_taus", taus)
+            # 经验众数点质量状态（随 state_dict 自动保存/加载，严格仅在训练集拟合）
+            self.register_buffer("mode_active", torch.tensor(False, dtype=torch.bool))
+            self.register_buffer("mode_value", torch.tensor(0.0, dtype=torch.float32))
+            self.register_buffer("mode_z", torch.tensor(0.0, dtype=torch.float32))
+            # 步长增量头与众数概率头：兼容单 [MASK] 与 multi_mask_k > 1
+            n_spread = 2 * self.quantile_half
+            if config.multi_mask_k > 1:
+                self.q_delta_w = nn.Parameter(torch.zeros(config.multi_mask_k, config.d_model, n_spread))
+                self.q_delta_b = nn.Parameter(torch.full((config.multi_mask_k, n_spread), -0.4))
+                self.q_mode_w = nn.Parameter(torch.randn(config.multi_mask_k, config.d_model) * 0.001)
+                self.q_mode_b = nn.Parameter(torch.zeros(config.multi_mask_k))
+                self.q_delta_head = None
+                self.q_mode_head = None
+            else:
+                self.q_delta_head = nn.Linear(config.d_model, n_spread)
+                nn.init.zeros_(self.q_delta_head.weight)
+                nn.init.constant_(self.q_delta_head.bias, -0.4)
+                self.q_mode_head = nn.Linear(config.d_model, 1)
+                nn.init.normal_(self.q_mode_head.weight, std=0.001)
+                nn.init.constant_(self.q_mode_head.bias, 0.0)
+                self.q_delta_w = None
+                self.q_delta_b = None
+                self.q_mode_w = None
+                self.q_mode_b = None
+        else:
+            self.quantile_m = 0
+            self.quantile_half = 0
+            self.quantile_beta = 5.0
+            self.q_delta_head = None
+            self.q_mode_head = None
+            self.q_delta_w = None
+            self.q_delta_b = None
+            self.q_mode_w = None
+            self.q_mode_b = None
+
     def set_target_scaler(self, shift: float, scale: float) -> None:
         scale_f = float(scale)
         if scale_f <= 0.0:
             raise ValueError(f"target_scale must be positive, got {scale_f}")
         self.target_shift.fill_(float(shift))
         self.target_scale.fill_(scale_f)
+        if self.quantile_m > 0:
+            self.mode_z.fill_((float(self.mode_value.item()) - float(shift)) / scale_f)
+
+    def set_target_mode(self, mode_value: float, mode_fraction: float) -> None:
+        """
+        根据训练集目标经验众数占比自动决定是否启用点质量混合栏栅（零领域硬编码）。
+        """
+        if self.quantile_m <= 0:
+            return
+        active = bool(float(mode_fraction) >= float(self.config.quantile_mode_threshold))
+        self.mode_active.fill_(active)
+        self.mode_value.fill_(float(mode_value))
+        scale_f = max(float(self.target_scale.item()), 1e-12)
+        shift_f = float(self.target_shift.item())
+        self.mode_z.fill_((float(mode_value) - shift_f) / scale_f)
+        if active and 0.0 < float(mode_fraction) < 1.0:
+            prior_logit = math.log(float(mode_fraction) / (1.0 - float(mode_fraction)))
+            with torch.no_grad():
+                if self.q_mode_b is not None:
+                    self.q_mode_b.fill_(prior_logit)
+                elif self.q_mode_head is not None:
+                    self.q_mode_head.bias.fill_(prior_logit)
 
     def set_hl_gauss_bounds(self, u_min: float, u_max: float) -> None:
         """设置 asinh(z) 空间的 HL-Gauss 分桶边界（仅用训练集拟合）。"""
@@ -248,3 +315,173 @@ class DecodeHead(nn.Module):
           < 0 表示预测为非零值
         """
         return self.zero_head(x_mask).squeeze(-1)
+
+    def _assemble_monotonic_quantiles(self, q_mid: Tensor, deltas_raw: Tensor) -> Tensor:
+        """
+        从锚定中位数 q_mid (...,) 与 2*half 维步长对数 deltas_raw (..., 2*half) 构造严格单调分位数 (..., M)。
+        """
+        half = self.quantile_half
+        lo_raw, hi_raw = deltas_raw.split(half, dim=-1)
+        lo_steps = F.softplus(lo_raw, beta=self.quantile_beta) * 0.25
+        hi_steps = F.softplus(hi_raw, beta=self.quantile_beta) * 0.25
+        # q_{mid - j} = q_mid - sum_{r=1}^j lo_steps[..., r-1], 从左到右按升序排列
+        q_lo = q_mid.unsqueeze(-1) - torch.cumsum(lo_steps, dim=-1).flip(-1)
+        q_hi = q_mid.unsqueeze(-1) + torch.cumsum(hi_steps, dim=-1)
+        return torch.cat([q_lo, q_mid.unsqueeze(-1), q_hi], dim=-1)
+
+    def predict_quantiles_and_mode_normalized(
+        self, x_repr: Tensor, is_multiquery: bool = False
+    ) -> tuple[Tensor, Tensor]:
+        """
+        返回标准化空间单调分位数与众数概率 logits:
+          - is_multiquery=True:  x_repr (N, K, D) -> quantiles (N, K, M), mode_logits (N, K)
+          - is_multiquery=False: x_repr (N, D)    -> quantiles (N, 1, M), mode_logits (N, 1)
+        全部在 FP32 下执行以保证分位数严格单调与数值精度。
+        """
+        if self.quantile_m <= 0:
+            raise RuntimeError("predict_quantiles_and_mode_normalized requires numeric_loss == 'quantile_crps'")
+        with torch.amp.autocast("cuda", enabled=False):
+            x = x_repr.float()
+            if is_multiquery:
+                q_mid = self.predict_number_normalized_multiquery(x)  # (N, K)
+                deltas_raw = torch.einsum("nkd,kdm->nkm", x, self.q_delta_w.float()) + self.q_delta_b.float().unsqueeze(0)
+                mode_logits = torch.einsum("nkd,kd->nk", x, self.q_mode_w.float()) + self.q_mode_b.float().unsqueeze(0)
+            else:
+                q_mid = self.predict_number_normalized(x).unsqueeze(1)  # (N, 1)
+                deltas_raw = self.q_delta_head(x).unsqueeze(1)          # (N, 1, 2*half)
+                mode_logits = self.q_mode_head(x)                       # (N, 1)
+            quantiles = self._assemble_monotonic_quantiles(q_mid, deltas_raw)
+            return quantiles, mode_logits
+
+    def compute_quantile_crps_loss(
+        self,
+        x_repr: Tensor,
+        targets_raw: Tensor,
+        is_multiquery: bool = False,
+    ) -> Tensor:
+        """
+        计算中位数锚定平滑 Pinball CRPS + （自动激活时）经验众数 BCE 混合栏栅损失。
+        全部在 FP32 执行；即使整批样本全为众数也严格无 NaN。
+        """
+        with torch.amp.autocast("cuda", enabled=False):
+            shift = self.target_shift.float()
+            scale = self.target_scale.float()
+            y_raw = targets_raw.float()
+            z_true = (y_raw - shift) / scale  # (N,)
+
+            quantiles, mode_logits = self.predict_quantiles_and_mode_normalized(
+                x_repr, is_multiquery=is_multiquery
+            )  # (N, K, M), (N, K)
+            taus = self.quantile_taus.float().view(1, 1, -1)  # (1, 1, M)
+            err = z_true.view(-1, 1, 1) - quantiles           # (N, K, M)
+            abs_err = err.abs()
+            beta = max(float(self.config.iqr_smooth_beta), 1e-6)
+            huber_mag = torch.where(abs_err < beta, 0.5 * (err * err) / beta, abs_err - 0.5 * beta)
+            pinball_w = torch.where(err >= 0.0, taus, 1.0 - taus)
+            # 乘 2.0 使 tau=0.5 处梯度尺度与 iqr_smooth_l1 完全对齐
+            per_sample_crps = (2.0 * huber_mag * pinball_w).mean(dim=(-2, -1))  # (N,)
+
+            if bool(self.mode_active.item()):
+                tol = max(1e-7, 1e-7 * float(scale.item()))
+                is_mode = ((y_raw - self.mode_value.float()).abs() <= tol).float()  # (N,)
+                is_mode_k = is_mode.unsqueeze(-1).expand_as(mode_logits)
+                bce_loss = F.binary_cross_entropy_with_logits(
+                    mode_logits, is_mode_k, reduction="mean"
+                )
+                non_mode_mask = 1.0 - is_mode
+                # 按 N_total 归一避免小批全众数时 0/0 NaN 及方差爆炸
+                cont_loss = (per_sample_crps * non_mode_mask).sum() / float(max(1, y_raw.numel()))
+                return cont_loss + float(self.config.quantile_mode_weight) * bce_loss
+
+            return per_sample_crps.mean()
+
+    @staticmethod
+    def bayes_l1_from_quantile_mixture(
+        quantiles: Tensor,
+        taus: Tensor,
+        mode_probs: Tensor | None = None,
+        mode_z: Tensor | None = None,
+        n_bisect: int = 16,
+    ) -> Tensor:
+        """
+        对 K 成员分位数混合分布（可选带位于 mode_z 的点质量 p_k）做全向量化二分，
+        求数学上严格的 Bayes-L1 (MAE) 最优估计（即混合 CDF 的 0.5 分位数）。
+
+        Args:
+            quantiles: (N, K, M) 严格单调递增分位数
+            taus:      (M,) 分位水平 (0 < tau_0 < ... < tau_{M-1} < 1)
+            mode_probs: 可选 (N, K) 点质量概率 p_k ∈ [0, 1]
+            mode_z:     可选标量点质量位置 z_mode
+            n_bisect:   二分迭代步数 (16 步精度 < range / 65536)
+        Returns:
+            z_star: (N,) 混合分布严格中位数
+        """
+        N, K, M = quantiles.shape
+        # 在两端外推 tau=0 与 tau=1 的端点构造连续分段线性 CDF
+        left_gap = (quantiles[..., 1:2] - quantiles[..., 0:1]).clamp(min=1e-4)
+        right_gap = (quantiles[..., -1:] - quantiles[..., -2:-1]).clamp(min=1e-4)
+        q_ext = torch.cat([quantiles[..., 0:1] - left_gap, quantiles, quantiles[..., -1:] + right_gap], dim=-1)  # (N,K,M+2)
+        q_left = q_ext[..., :-1]   # (N, K, M+1)
+        q_right = q_ext[..., 1:]   # (N, K, M+1)
+        q_span = (q_right - q_left).clamp(min=1e-6)
+
+        tau_ext = torch.cat([
+            taus.new_zeros(1),
+            taus,
+            taus.new_ones(1),
+        ], dim=0)  # (M+2,)
+        dtau = (tau_ext[1:] - tau_ext[:-1]).view(1, 1, -1)  # (1, 1, M+1)
+
+        def _mix_cdf(z: Tensor) -> Tensor:
+            # z: (N,) -> return F_mix(z): (N,)
+            z_exp = z.view(N, 1, 1)
+            frac = ((z_exp - q_left) / q_span).clamp(0.0, 1.0)
+            f_cont = (frac * dtau).sum(dim=-1)  # (N, K)
+            if mode_probs is not None and mode_z is not None:
+                step = (z.unsqueeze(-1) >= mode_z).to(f_cont.dtype)  # (N, 1)
+                f_k = mode_probs * step + (1.0 - mode_probs) * f_cont
+            else:
+                f_k = f_cont
+            return f_k.mean(dim=-1)
+
+        lo = q_ext[..., 0].amin(dim=-1) - 1e-4
+        hi = q_ext[..., -1].amax(dim=-1) + 1e-4
+        if mode_probs is not None and mode_z is not None:
+            mz = mode_z.expand_as(lo)
+            lo = torch.minimum(lo, mz - 1e-4)
+            hi = torch.maximum(hi, mz + 1e-4)
+
+        for _ in range(n_bisect):
+            mid = 0.5 * (lo + hi)
+            cdf_mid = _mix_cdf(mid)
+            hi = torch.where(cdf_mid >= 0.5, mid, hi)
+            lo = torch.where(cdf_mid < 0.5, mid, lo)
+
+        z_star = 0.5 * (lo + hi)
+        if mode_probs is not None and mode_z is not None:
+            # 离散点质量处精确吸附：若 F_mix(mode_z^-) < 0.5 <= F_mix(mode_z) 则严格返回 mode_z
+            mz_vec = mode_z.expand(N)
+            cdf_left = _mix_cdf(mz_vec - 1e-5)
+            cdf_at = _mix_cdf(mz_vec)
+            at_mode = (cdf_left < 0.5) & (cdf_at >= 0.5)
+            z_star = torch.where(at_mode, mz_vec, z_star)
+        return z_star
+
+    def predict_number_quantile_crps(
+        self, x_repr: Tensor, is_multiquery: bool = False
+    ) -> Tensor:
+        """返回物理空间严格 Bayes-L1 最优预测 (N,) (FP32)。"""
+        with torch.amp.autocast("cuda", enabled=False):
+            quantiles, mode_logits = self.predict_quantiles_and_mode_normalized(
+                x_repr, is_multiquery=is_multiquery
+            )
+            if bool(self.mode_active.item()):
+                mode_probs = torch.sigmoid(mode_logits)
+                mode_z = self.mode_z.float()
+            else:
+                mode_probs = None
+                mode_z = None
+            z_star = self.bayes_l1_from_quantile_mixture(
+                quantiles, self.quantile_taus.float(), mode_probs=mode_probs, mode_z=mode_z
+            )
+            return self.target_shift.float() + self.target_scale.float() * z_star

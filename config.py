@@ -127,11 +127,17 @@ class ModelConfig:
     #   "iqr_l1": 训练集 median/IQR 标准化空间上的纯 L1 loss (零超参、尺度不变、无 Jensen 偏置)
     #   "iqr_smooth_l1": 训练集 median/IQR 标准化空间上的 Smooth-L1 loss (零点附近二次平滑、外围严格 L1)
     #   "iqr_robust_l1": 训练集 median/IQR 标准化空间上的 Laplace 异方差鲁棒 L1 loss
+    #   "quantile_crps": 中位数锚定单调分位数 CRPS + 训练集自动检测经验众数点质量混合栏栅 (Exact Bayes-L1 混合 CDF 二分)
     numeric_loss: str = "huber"
     # Huber loss 的 L1/L2 转折点；仅 numeric_loss="huber" 时生效
     numeric_huber_delta: float = 1.0
-    # iqr_smooth_l1 在标准化空间 z 上的平滑转折半径 (默认 0.02 IQR，>98% 区间严格等价纯 L1)
+    # iqr_smooth_l1 / quantile_crps 在标准化空间 z 上的平滑转折半径 (默认 0.02 IQR，>98% 区间严格等价纯 L1)
     iqr_smooth_beta: float = 0.02
+    # quantile_crps 参数（仅 numeric_loss="quantile_crps" 生效）
+    quantile_num_levels: int = 17
+    quantile_softplus_beta: float = 5.0
+    quantile_mode_weight: float = 0.25
+    quantile_mode_threshold: float = 0.05
     # iqr_robust_l1 的 log_sigma 截断范围
     robust_log_sigma_min: float = -6.0
     robust_log_sigma_max: float = 4.0
