@@ -52,23 +52,27 @@ def evaluate(model, test_loader, device, metric="mae"):
                 t_fwd += time.time() - t1
 
                 t2 = time.time()
-                mask_reprs = []
+                sample_mask_pairs = []
                 true_vals = []
                 for sample_idx in range(len(batched_leaves)):
                     masks = batched_masks[sample_idx]
                     for mask_pos, (true_val, val_type) in masks.items():
                         if val_type == "number":
-                            mask_reprs.append(out[sample_idx, mask_pos])
+                            sample_mask_pairs.append((sample_idx, mask_pos))
                             true_vals.append(float(true_val))
                         else:
                             raise NotImplementedError(
                                 f"evaluate() only supports number masks; got val_type={val_type!r}"
                             )
-                if mask_reprs:
-                    repr_batch = torch.stack(mask_reprs, dim=0)
-                    preds_batch = model.decode_head.predict_number(repr_batch)
+                if sample_mask_pairs:
+                    if hasattr(model, "predict_masked_numbers"):
+                        preds_batch = model.predict_masked_numbers(out, sample_mask_pairs)
+                    else:
+                        repr_batch = torch.stack([out[b, p] for b, p in sample_mask_pairs], dim=0)
+                        preds_batch = model.decode_head.predict_number(repr_batch)
                     # 零值分类头：logit > 0 (sigmoid > 0.5) → 直接输出 0
                     if model.config.use_zero_head:
+                        repr_batch = torch.stack([out[b, p] for b, p in sample_mask_pairs], dim=0)
                         zero_logits = model.decode_head.predict_is_zero(repr_batch)
                         preds_batch = torch.where(zero_logits > 0, torch.zeros_like(preds_batch), preds_batch)
                     preds_list = preds_batch.cpu().tolist()

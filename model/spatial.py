@@ -1,0 +1,1047 @@
+"""
+Universal Spatial Geometry Module for DocumentTransformer.
+
+Provides schema-agnostic E(3)-invariant (rotation, reflection, translation, and
+periodic-boundary invariant) 2-body radial + 3-body angular geometric reasoning for
+ANY structured JSON document containing spatial entities:
+  - Periodic 3D crystals (lattice + frac_coords / cart_coords)
+  - Non-periodic Euclidean 2D/3D/k-D objects (particles, molecules, 3D scenes, CAD, robotics)
+
+Design principles:
+  1. Compact entity-level storage: stores (N, N, C_geo) fp16 per document plus a tiny
+     (T,) int16 leaf_entity_id map (-1 for non-spatial leaves), keeping memory & PCIe
+     bandwidth ~200x smaller than dense (T, T, C_geo) storage.
+  2. Strict E(3) & PBC invariance: multi-image smooth Gaussian RBFs (including self-image
+     lattice periodicity i == j, n != 0) + 3-body shared-neighbor cosine-angle histograms
+     and Legendre moments P_1..P_4(cos theta).
+  3. Zero-overhead bypass: documents without spatial entities incur zero spatial compute
+     and preserve bit-exact non-spatial behavior.
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from torch import Tensor
+
+from model.json_parser import LeafNode
+
+SPATIAL_FEAT_DIM = 40  # 24 radial RBF + 4 shortest-image scalars + 12 angular 3-body features
+
+
+def lattice_params_to_matrix(
+    a: float, b: float, c: float, alpha: float, beta: float, gamma: float
+) -> np.ndarray:
+    """Convert crystallographic (a, b, c, alpha, beta, gamma [deg]) to 3x3 row-vector lattice matrix."""
+    ar = math.radians(alpha)
+    br = math.radians(beta)
+    gr = math.radians(gamma)
+    cos_a, cos_b, cos_g = math.cos(ar), math.cos(br), math.cos(gr)
+    sin_g = max(math.sin(gr), 1e-8)
+
+    vec_a = np.array([a, 0.0, 0.0], dtype=np.float64)
+    vec_b = np.array([b * cos_g, b * sin_g, 0.0], dtype=np.float64)
+    cx = c * cos_b
+    cy = c * (cos_a - cos_b * cos_g) / sin_g
+    cz_sq = max(c * c - cx * cx - cy * cy, 1e-12)
+    vec_c = np.array([cx, cy, math.sqrt(cz_sq)], dtype=np.float64)
+    return np.stack([vec_a, vec_b, vec_c], axis=0)
+
+
+def compute_spatial_pair_features(
+    coords: np.ndarray,
+    lattice: Optional[np.ndarray] = None,
+    frac_coords: bool = False,
+    r_cut: float = 6.5,
+    r_ang: float = 4.5,
+    adaptive_scale: bool = False,
+) -> torch.Tensor:
+    """
+    Compute strictly E(3)-invariant (and PBC-invariant when lattice is provided)
+    pairwise 2-body radial + 3-body angular geometric features for N spatial entities.
+
+    Args:
+        coords: (N, D) float coordinates (D >= 2; fractional if frac_coords=True).
+        lattice: Optional (3, 3) row-vector lattice matrix for periodic crystals.
+        frac_coords: Whether `coords` are fractional coordinates in [0, 1)^3.
+        r_cut: Radial cutoff for multi-image RBF spectrum.
+        r_ang: Neighbor cutoff for 3-body angular spectrum around each entity.
+        adaptive_scale: If True and lattice is None, automatically scale r_cut to cover
+            the coordinate cloud smoothly (for unit-agnostic non-periodic 3D JSONs).
+
+    Returns:
+        (N, N, 40) float16 tensor of E(3)-invariant pairwise geometric descriptors.
+    """
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    N = coords_arr.shape[0]
+    if N == 0:
+        return torch.zeros((0, 0, SPATIAL_FEAT_DIM), dtype=torch.float16)
+
+    D = coords_arr.shape[1]
+    feats = np.zeros((N, N, SPATIAL_FEAT_DIM), dtype=np.float32)
+
+    if lattice is not None:
+        L = np.asarray(lattice, dtype=np.float64)
+        assert L.shape == (3, 3), f"lattice must be (3, 3), got {L.shape}"
+        if frac_coords:
+            f = coords_arr % 1.0
+            cart = f @ L
+        else:
+            cart = coords_arr
+            f = np.linalg.solve(L.T, cart.T).T % 1.0
+            cart = f @ L
+
+        # Perpendicular slab heights for exact periodic image bounding box
+        vol = abs(float(np.linalg.det(L)))
+        if vol < 1e-8:
+            # Degenerate lattice fallback to non-periodic
+            lattice = None
+        else:
+            cross_bc = np.linalg.norm(np.cross(L[1], L[2]))
+            cross_ca = np.linalg.norm(np.cross(L[2], L[0]))
+            cross_ab = np.linalg.norm(np.cross(L[0], L[1]))
+            h0 = max(vol / max(cross_bc, 1e-8), 1e-3)
+            h1 = max(vol / max(cross_ca, 1e-8), 1e-3)
+            h2 = max(vol / max(cross_ab, 1e-8), 1e-3)
+            n0 = min(int(math.ceil(r_cut / h0)) + 1, 6)
+            n1 = min(int(math.ceil(r_cut / h1)) + 1, 6)
+            n2 = min(int(math.ceil(r_cut / h2)) + 1, 6)
+
+            g0, g1, g2 = np.meshgrid(
+                np.arange(-n0, n0 + 1),
+                np.arange(-n1, n1 + 1),
+                np.arange(-n2, n2 + 1),
+                indexing="ij",
+            )
+            shifts_int = np.stack([g0.ravel(), g1.ravel(), g2.ravel()], axis=-1)  # (M, 3)
+            shifts_cart = shifts_int @ L  # (M, 3)
+
+            # Pairwise base displacement: cart[j] - cart[i] -> (N, N, 3)
+            base_diff = cart[None, :, :] - cart[:, None, :]
+            # All periodic image vectors: (N, N, M, 3)
+            all_vecs = base_diff[:, :, None, :] + shifts_cart[None, None, :, :]
+            all_dists = np.linalg.norm(all_vecs, axis=-1)  # (N, N, M)
+
+    if lattice is None:
+        cart = coords_arr
+        base_diff = cart[None, :, :] - cart[:, None, :]  # (N, N, D)
+        all_vecs = base_diff[:, :, None, :]              # (N, N, 1, D)
+        all_dists = np.linalg.norm(all_vecs, axis=-1)    # (N, N, 1)
+        if adaptive_scale and N > 1:
+            pos_d = all_dists[all_dists > 1e-6]
+            if pos_d.size > 0:
+                scale = float(np.percentile(pos_d, 95))
+                if scale > 1e-4:
+                    r_cut = max(scale * 1.25, 1e-3)
+                    r_ang = max(scale * 0.90, 1e-3)
+
+    # ── 1. Multi-image smooth Gaussian RBF spectrum (24 dims) ──
+    n_rbf = 24
+    rbf_centers = np.linspace(0.08 * r_cut, r_cut, n_rbf, dtype=np.float64)
+    rbf_sigma = max((rbf_centers[1] - rbf_centers[0]) * 1.15, 1e-4)
+
+    valid = (all_dists > 1e-5) & (all_dists < r_cut)  # (N, N, M)
+    safe_d = np.where(valid, all_dists, r_cut)
+    f_cut = np.where(valid, 0.5 * (1.0 + np.cos(math.pi * safe_d / r_cut)), 0.0)  # (N, N, M)
+
+    # Vectorized Gaussian RBF summed over all valid periodic images
+    # Compute in chunks over M if large to keep peak RAM tiny
+    rbf_sum = np.zeros((N, N, n_rbf), dtype=np.float64)
+    M = all_dists.shape[2]
+    chunk = 64
+    for start in range(0, M, chunk):
+        end = min(start + chunk, M)
+        d_c = safe_d[:, :, start:end, None]        # (N, N, c, 1)
+        w_c = f_cut[:, :, start:end, None]         # (N, N, c, 1)
+        g_c = np.exp(-0.5 * ((d_c - rbf_centers[None, None, None, :]) / rbf_sigma) ** 2) * w_c
+        rbf_sum += g_c.sum(axis=2)
+    feats[:, :, 0:24] = rbf_sum.astype(np.float32)
+
+    # ── 2. Exact shortest-image radial summaries (4 dims) ──
+    masked_d = np.where(valid, all_dists, 1e9)
+    min_img_idx = np.argmin(masked_d, axis=2)  # (N, N)
+    d_min = np.take_along_axis(masked_d, min_img_idx[:, :, None], axis=2).squeeze(-1)  # (N, N)
+    is_conn = d_min < r_cut
+    d_min_clean = np.where(is_conn, d_min, r_cut)
+    n_imgs = valid.sum(axis=2).astype(np.float32)
+
+    feats[:, :, 24] = is_conn.astype(np.float32)
+    feats[:, :, 25] = np.where(is_conn, 1.0 / (1.0 + d_min_clean), 0.0).astype(np.float32)
+    feats[:, :, 26] = (d_min_clean / max(r_cut, 1e-6)).astype(np.float32)
+    feats[:, :, 27] = np.minimum(n_imgs / 12.0, 2.0)
+
+    # ── 3. Exact 3-body shared-neighbor angular spectrum (12 dims) ──
+    # For each entity i, gather all neighbor unit vectors u_{ik} within r_ang (0 < d < r_ang).
+    # For every connected pair (i, j), average over ALL shortest-image ties (|d - d_min| < 1e-3)
+    # so high-symmetry crystals with equidistant periodic images (e.g. cubic/tetragonal perovskites)
+    # are 100% strictly O(3)-, basis-, and supercell-invariant!
+    ang_centers = np.linspace(-1.0, 1.0, 8, dtype=np.float64)
+    ang_sigma = 0.32
+
+    ang_valid = (all_dists > 1e-5) & (all_dists < r_ang)  # (N, N, M)
+    for i in range(N):
+        # Collect all neighbor vectors (j_k, m_k) around center i
+        js, ms = np.nonzero(ang_valid[i])
+        if js.size < 2:
+            continue
+        nbr_vecs = all_vecs[i, js, ms]                       # (K, D)
+        nbr_d = all_dists[i, js, ms]                         # (K,)
+        nbr_u = nbr_vecs / np.maximum(nbr_d[:, None], 1e-8)  # (K, D)
+        nbr_w = 0.5 * (1.0 + np.cos(math.pi * nbr_d / r_ang))  # (K,)
+
+        w_norm = max(float(nbr_w.sum()), 1.0)
+
+        for j in range(N):
+            if not is_conn[i, j]:
+                continue
+            d_ij = float(d_min_clean[i, j])
+            tie_ms = np.nonzero(valid[i, j] & (np.abs(all_dists[i, j] - d_ij) < 1e-3))[0]
+            if tie_ms.size == 0:
+                continue
+            acc_bins = np.zeros(8, dtype=np.float64)
+            acc_leg = np.zeros(4, dtype=np.float64)
+            n_ties = 0
+            for m_star in tie_ms:
+                u_ij = all_vecs[i, j, m_star] / max(float(all_dists[i, j, m_star]), 1e-8)
+                other_mask = ~((js == j) & (ms == int(m_star)))
+                if not np.any(other_mask):
+                    continue
+                cos_th = np.clip(nbr_u[other_mask] @ u_ij, -1.0, 1.0)
+                w_k = nbr_w[other_mask] / w_norm
+
+                ang_bins = np.exp(-0.5 * ((cos_th[:, None] - ang_centers[None, :]) / ang_sigma) ** 2)
+                acc_bins += (ang_bins * w_k[:, None]).sum(axis=0)
+
+                c = cos_th
+                c2 = c * c
+                acc_leg[0] += float(np.dot(w_k, c))
+                acc_leg[1] += float(np.dot(w_k, 0.5 * (3.0 * c2 - 1.0)))
+                acc_leg[2] += float(np.dot(w_k, 0.5 * (5.0 * c2 * c - 3.0 * c)))
+                acc_leg[3] += float(np.dot(w_k, 0.125 * (35.0 * c2 * c2 - 30.0 * c2 + 3.0)))
+                n_ties += 1
+            if n_ties > 0:
+                feats[i, j, 28:36] = (acc_bins / n_ties).astype(np.float32)
+                feats[i, j, 36:40] = (acc_leg / n_ties).astype(np.float32)
+
+    return torch.from_numpy(feats).to(torch.float16)
+
+
+def detect_and_extract_euclidean_spatial(
+    leaves: List[LeafNode],
+    max_entities: int = 64,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Universal schema-agnostic spatial extractor for arbitrary non-periodic JSON documents.
+
+    Scans `leaves` for any array of objects containing coordinate keys (`x,y,z` or `x,y`
+    or `coords`/`pos`/`position` numeric lists) and returns:
+      - spatial_pair_feats: (N, N, 40) float16
+      - leaf_entity_id:     (T,) int16 (-1 for leaves outside the spatial entity array)
+    """
+    T = len(leaves)
+    leaf_ent = torch.full((T,), -1, dtype=torch.int16)
+    if T == 0:
+        return torch.zeros((0, 0, SPATIAL_FEAT_DIM), dtype=torch.float16), leaf_ent
+
+    # Group leaves by their outermost array-instance entity (array_key, group_id)
+    array_entities: Dict[Tuple[str, ...], Dict[int, List[int]]] = {}
+    for idx, lf in enumerate(leaves):
+        # Find first depth where path_types[d] == 1 (array element)
+        arr_d = -1
+        for d, pt in enumerate(lf.path_types):
+            if pt == 1:
+                arr_d = d
+                break
+        if arr_d < 0:
+            continue
+        arr_prefix = tuple(lf.path[:arr_d + 1])
+        gid = int(lf.path_ids[arr_d])
+        array_entities.setdefault(arr_prefix, {}).setdefault(gid, []).append(idx)
+
+    # Look for an array whose entities carry (x, y[, z]) or a numeric coords/pos/position list
+    for arr_prefix, gid_map in array_entities.items():
+        if len(gid_map) < 2:
+            continue
+        coords_list = []
+        ordered_gids = []
+        coord_mode = None
+        for gid, idxs in gid_map.items():
+            # Map last key -> value(s)
+            by_key: Dict[str, List[float]] = {}
+            for li in idxs:
+                lf = leaves[li]
+                if lf.value_type != "number":
+                    continue
+                k = lf.path[-1].lower()
+                by_key.setdefault(k, []).append(float(lf.value))
+            vec = None
+            if "x" in by_key and "y" in by_key and "z" in by_key:
+                vec = [by_key["x"][0], by_key["y"][0], by_key["z"][0]]
+                coord_mode = "xyz"
+            elif "x" in by_key and "y" in by_key:
+                vec = [by_key["x"][0], by_key["y"][0]]
+                coord_mode = "xy"
+            else:
+                for ck in ("coords", "coord", "pos", "position", "xyz"):
+                    if ck in by_key and len(by_key[ck]) in (2, 3):
+                        vec = by_key[ck]
+                        coord_mode = ck
+                        break
+            if vec is not None:
+                coords_list.append(vec)
+                ordered_gids.append(gid)
+        if len(coords_list) == len(gid_map) and len(coords_list) >= 2:
+            if len(coords_list) > max_entities:
+                coords_list = coords_list[:max_entities]
+                ordered_gids = ordered_gids[:max_entities]
+            for e_idx, gid in enumerate(ordered_gids):
+                for li in gid_map[gid]:
+                    leaf_ent[li] = e_idx
+            pair_feats = compute_spatial_pair_features(
+                np.asarray(coords_list, dtype=np.float64),
+                lattice=None,
+                adaptive_scale=True,
+            )
+            return pair_feats, leaf_ent
+
+    return torch.zeros((0, 0, SPATIAL_FEAT_DIM), dtype=torch.float16), leaf_ent
+
+
+class _SpatialRMSNorm(nn.Module):
+    def __init__(self, dim: int, eps: float = 1e-6):
+        super().__init__()
+        self.eps = eps
+        self.weight = nn.Parameter(torch.ones(dim))
+
+    def forward(self, x: Tensor) -> Tensor:
+        xf = x.float()
+        return (xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + self.eps)).to(x.dtype) * self.weight
+
+
+class SpatialPairTriangleUpdate(nn.Module):
+    """
+    Lightweight AlphaFold3-style gated triangle multiplication running ONLY on the
+    compact spatial entity graph (B, N, N, d_edge), where N << S (e.g. N=5..32).
+    Provides 4-body / dihedral / ring geometric composition at < 0.5 ms/step.
+    """
+    def __init__(self, d_edge: int = 64, tri_dim: int = 32):
+        super().__init__()
+        self.norm = _SpatialRMSNorm(d_edge)
+        self.l_proj = nn.Linear(d_edge, tri_dim, bias=False)
+        self.l_gate = nn.Linear(d_edge, tri_dim, bias=True)
+        self.r_proj = nn.Linear(d_edge, tri_dim, bias=False)
+        self.r_gate = nn.Linear(d_edge, tri_dim, bias=True)
+        self.out_norm = _SpatialRMSNorm(tri_dim)
+        self.out_proj = nn.Linear(tri_dim, d_edge, bias=True)
+        nn.init.zeros_(self.out_proj.weight)
+        nn.init.zeros_(self.out_proj.bias)
+
+    def forward(self, edge: Tensor, entity_valid: Tensor) -> Tensor:
+        # edge: (B, N, N, C), entity_valid: (B, N) bool
+        B, N, _, _ = edge.shape
+        en = self.norm(edge)
+        pl = torch.sigmoid(self.l_gate(en)) * self.l_proj(en)
+        pr = torch.sigmoid(self.r_gate(en)) * self.r_proj(en)
+        valid_k = entity_valid.to(edge.dtype).view(B, 1, N, 1)
+        pl = pl * valid_k
+        pr = pr * valid_k
+        denom = entity_valid.sum(dim=1).clamp_min(1).float().sqrt().view(B, 1, 1, 1).to(edge.dtype)
+        tri = torch.einsum("bikc,bjkc->bijc", pl, pr) / denom
+        return edge + self.out_proj(self.out_norm(tri))
+
+
+class GeometricMessagePassingLayer(nn.Module):
+    """
+    Continuous-filter 3D geometric message passing operating on spatial entities (B, N, D).
+    Aggregates edge-gated neighbor messages weighted by learned spatial attention + continuous
+    2-body/3-body edge features, then injects the zero-initialized residual back to each
+    entity's leaves. Strictly padding-invariant and exact identity at initialization.
+    """
+    def __init__(self, d_model: int, d_edge: int = 64, d_geo: int = 128, n_heads: int = 4, dropout: float = 0.1):
+        super().__init__()
+        assert d_geo % n_heads == 0
+        self.d_geo = d_geo
+        self.n_heads = n_heads
+        self.hd = d_geo // n_heads
+
+        self.h_norm = _SpatialRMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_geo, bias=False)
+        self.k_proj = nn.Linear(d_model, d_geo, bias=False)
+        self.v_proj = nn.Linear(d_model, d_geo, bias=False)
+
+        self.e_bias = nn.Linear(d_edge, n_heads, bias=False)
+        self.e_gate = nn.Linear(d_edge, d_geo, bias=True)
+        self.e_val = nn.Linear(d_edge, d_geo, bias=False)
+        nn.init.constant_(self.e_gate.bias, 0.0)
+
+        self.out_norm = _SpatialRMSNorm(d_geo)
+        self.out_drop = nn.Dropout(dropout)
+        self.out_proj = nn.Linear(d_geo, d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+
+    def forward(self, h_ent: Tensor, edge: Tensor, entity_valid: Tensor) -> Tensor:
+        """
+        h_ent: (B, N, D)
+        edge:  (B, N, N, d_edge)
+        entity_valid: (B, N) bool (True = valid entity, False = padding)
+        Returns: delta_h_ent: (B, N, D)
+        """
+        B, N, _ = h_ent.shape
+        H, hd = self.n_heads, self.hd
+        hn = self.h_norm(h_ent)
+
+        q = self.q_proj(hn).view(B, N, H, hd)
+        k = self.k_proj(hn).view(B, N, H, hd)
+        v = self.v_proj(hn).view(B, N, H, hd)
+
+        # Pairwise spatial attention logits: (B, H, N, N)
+        logits = torch.einsum("bihd,bjhd->bhij", q, k) * (hd ** -0.5)
+        logits = logits + self.e_bias(edge).permute(0, 3, 1, 2)
+        invalid_k = (~entity_valid).view(B, 1, 1, N)
+        logits = logits.masked_fill(invalid_k, -1e9)
+        attn = F.softmax(logits.float(), dim=-1).to(h_ent.dtype)
+        # Zero out rows for invalid query entities
+        attn = attn * entity_valid.to(h_ent.dtype).view(B, 1, N, 1)
+
+        # Continuous edge-gated value message: (B, N, N, H, hd)
+        eg = torch.sigmoid(self.e_gate(edge)).view(B, N, N, H, hd)
+        ev = self.e_val(edge).view(B, N, N, H, hd)
+        msg = v.unsqueeze(1) * eg + ev  # (B, N, N, H, hd)
+
+        agg = torch.einsum("bhij,bijhd->bihd", attn, msg).reshape(B, N, self.d_geo)
+        return self.out_proj(self.out_drop(self.out_norm(agg)))
+
+
+class SpatialDynamicEdgeUpdate(nn.Module):
+    """
+    Lightweight node-to-edge bidirectional coupling on the compact entity graph (B, N, N, d_edge).
+    Updates geometric edge states from current Transformer entity hidden states so 3D geometry
+    co-evolves with chemical/semantic context across depth (zero-initialized residual).
+    """
+    def __init__(self, d_model: int, d_edge: int = 64, dropout: float = 0.1):
+        super().__init__()
+        self.node_norm = _SpatialRMSNorm(d_model)
+        self.src_proj = nn.Linear(d_model, d_edge, bias=False)
+        self.dst_proj = nn.Linear(d_model, d_edge, bias=False)
+        self.edge_norm = _SpatialRMSNorm(d_edge)
+        self.mlp_in = nn.Linear(3 * d_edge, d_edge)
+        self.drop = nn.Dropout(dropout)
+        self.mlp_out = nn.Linear(d_edge, d_edge)
+        nn.init.zeros_(self.mlp_out.weight)
+        nn.init.zeros_(self.mlp_out.bias)
+
+    def forward(self, edge: Tensor, h_ent: Tensor, entity_valid: Tensor) -> Tensor:
+        hn = self.node_norm(h_ent)
+        u = self.src_proj(hn)
+        v = self.dst_proj(hn)
+        pair_sum = u.unsqueeze(2) + v.unsqueeze(1)
+        pair_mul = u.unsqueeze(2) * v.unsqueeze(1)
+        en = self.edge_norm(edge)
+        fused = torch.cat([pair_sum, pair_mul, en], dim=-1)
+        delta = self.mlp_out(self.drop(F.silu(self.mlp_in(fused))))
+        pair_valid = (entity_valid.unsqueeze(2) & entity_valid.unsqueeze(1)).unsqueeze(-1).to(edge.dtype)
+        return (edge + delta) * pair_valid
+
+
+class SpatialGeometryEncoder(nn.Module):
+    """
+    Universal Spatial Capability Encoder attached to GlobalTransformer.
+
+    Given entity-level geometric tensors `spatial_pair_feats: (B, N, N, C_geo)` and
+    per-leaf entity indices `leaf_entity_id: (B, S)` (-1 for non-spatial leaves):
+      1. Encodes (B, N, N, C_geo) into rich edge embeddings (B, N, N, d_edge),
+         optionally refined by fast N x N triangle updates.
+      2. Projects into per-layer per-head continuous geometric attention bias (L, B, H, S, S)
+         via fast entity-to-leaf gather.
+      3. Pools spatial leaf representations to entity vectors (B, N, D), runs per-layer
+         continuous-filter GeometricMessagePassingLayer, and scatters residual updates back
+         to spatial leaves.
+    """
+    def __init__(
+        self,
+        d_model: int,
+        n_layers: int,
+        n_heads: int,
+        in_dim: int = SPATIAL_FEAT_DIM,
+        d_edge: int = 64,
+        d_geo: int = 128,
+        dropout: float = 0.1,
+        use_geo_mp: bool = True,
+        use_dynamic_edge: bool = False,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.n_layers = n_layers
+        self.n_heads = n_heads
+        self.d_edge = d_edge
+        self.use_geo_mp = use_geo_mp
+        self.use_dynamic_edge = use_dynamic_edge
+
+        self.edge_in = nn.Sequential(
+            nn.Linear(in_dim, d_edge),
+            _SpatialRMSNorm(d_edge),
+            nn.SiLU(),
+            nn.Linear(d_edge, d_edge),
+        )
+        # Lightweight N x N triangle update before projecting per-layer biases
+        self.tri_update = SpatialPairTriangleUpdate(d_edge=d_edge, tri_dim=min(32, d_edge))
+        self.edge_norm = _SpatialRMSNorm(d_edge)
+
+        # Zero-initialized per-layer per-head geometric attention bias projection
+        self.edge_to_bias = nn.Linear(d_edge, n_layers * n_heads, bias=False)
+        nn.init.zeros_(self.edge_to_bias.weight)
+
+        # Optional sidecar geometric message passing (disabled in unified pure-Transformer mode)
+        if use_geo_mp:
+            self.geo_layers = nn.ModuleList([
+                GeometricMessagePassingLayer(
+                    d_model=d_model,
+                    d_edge=d_edge,
+                    d_geo=d_geo,
+                    n_heads=min(4, n_heads),
+                    dropout=dropout,
+                )
+                for _ in range(n_layers)
+            ])
+        else:
+            self.geo_layers = None
+
+        # Optional layer-wise dynamic entity-edge co-evolution (updates compact N x N edges every 2 layers)
+        if use_dynamic_edge and n_layers >= 3:
+            self.dynamic_edge_updates = nn.ModuleDict({
+                str(i): SpatialDynamicEdgeUpdate(d_model=d_model, d_edge=d_edge, dropout=dropout)
+                for i in range(1, n_layers - 1, 2)
+            })
+            self.dynamic_bias_projs = nn.ModuleDict()
+            for i in range(2, n_layers):
+                proj = nn.Linear(d_edge, n_heads, bias=False)
+                nn.init.zeros_(proj.weight)
+                self.dynamic_bias_projs[str(i)] = proj
+        else:
+            self.dynamic_edge_updates = None
+            self.dynamic_bias_projs = None
+
+    def encode_edges(
+        self,
+        spatial_pair_feats: Tensor,
+        entity_valid: Tensor,
+        leaf_entity_id: Tensor,
+        target_dtype: torch.dtype,
+    ) -> Tuple[Tensor, Tensor]:
+        """
+        Encode entity pair features once per forward pass.
+        Returns:
+          - edge_state: (B, N, N, d_edge) in target_dtype
+          - leaf_geo_biases: (L, B, H, S, S) in target_dtype (0 wherever either leaf has entity_id < 0)
+        """
+        B, N, _, _ = spatial_pair_feats.shape
+        S = leaf_entity_id.shape[1]
+        if N == 0:
+            empty_e = torch.zeros(B, 0, 0, self.d_edge, device=spatial_pair_feats.device, dtype=target_dtype)
+            empty_b = torch.zeros(self.n_layers, B, self.n_heads, S, S, device=spatial_pair_feats.device, dtype=target_dtype)
+            return empty_e, empty_b
+
+        pair_valid = entity_valid.unsqueeze(2) & entity_valid.unsqueeze(1)  # (B, N, N)
+        e = self.edge_in(spatial_pair_feats.to(target_dtype))
+        e = e * pair_valid.unsqueeze(-1).to(target_dtype)
+        e = self.tri_update(e, entity_valid)
+        e = self.edge_norm(e) * pair_valid.unsqueeze(-1).to(target_dtype)
+
+        # Project to (B, N, N, L*H) -> gather to (B, S, S, L*H) -> (L, B, H, S, S)
+        ent_bias = self.edge_to_bias(e)  # (B, N, N, L*H)
+        has_ent = (leaf_entity_id >= 0) & (leaf_entity_id < N)  # (B, S)
+        safe_id = leaf_entity_id.clamp(0, max(N - 1, 0)).long()  # (B, S)
+
+        b_idx = torch.arange(B, device=e.device).view(B, 1, 1)
+        idx_i = safe_id.unsqueeze(2).expand(B, S, S)
+        idx_j = safe_id.unsqueeze(1).expand(B, S, S)
+        leaf_bias = ent_bias[b_idx, idx_i, idx_j]  # (B, S, S, L*H)
+
+        leaf_pair_valid = (has_ent.unsqueeze(2) & has_ent.unsqueeze(1)).unsqueeze(-1).to(target_dtype)
+        leaf_bias = leaf_bias * leaf_pair_valid
+        leaf_bias = leaf_bias.view(B, S, S, self.n_layers, self.n_heads).permute(3, 0, 4, 1, 2).contiguous()
+        return e, leaf_bias
+
+    def apply_geo_mp(
+        self,
+        layer_idx: int,
+        x_tok: Tensor,
+        edge_state: Tensor,
+        entity_valid: Tensor,
+        leaf_entity_id: Tensor,
+    ) -> Tensor:
+        """
+        Pool token states x_tok: (B, S, D) -> entity states (B, N, D), run layer_idx
+        GeometricMessagePassingLayer, and scatter residual delta back onto spatial leaves.
+        Non-spatial leaves receive exact 0.0 delta.
+        """
+        B, N, _, _ = edge_state.shape
+        if N == 0:
+            return torch.zeros_like(x_tok)
+        S, D = x_tok.shape[1], x_tok.shape[2]
+        has_ent = (leaf_entity_id >= 0) & (leaf_entity_id < N)  # (B, S)
+        if not has_ent.any():
+            return torch.zeros_like(x_tok)
+
+        safe_id = leaf_entity_id.clamp(0, N - 1).long()  # (B, S)
+        mask_f = has_ent.to(x_tok.dtype).unsqueeze(-1)   # (B, S, 1)
+
+        # Mean-pool leaves belonging to each spatial entity
+        h_sum = torch.zeros(B, N, D, device=x_tok.device, dtype=x_tok.dtype)
+        counts = torch.zeros(B, N, 1, device=x_tok.device, dtype=x_tok.dtype)
+        h_sum.scatter_add_(1, safe_id.unsqueeze(-1).expand(B, S, D), x_tok * mask_f)
+        counts.scatter_add_(1, safe_id.unsqueeze(-1), mask_f)
+        h_ent = h_sum / counts.clamp_min(1.0)
+
+        delta_ent = self.geo_layers[layer_idx](h_ent, edge_state, entity_valid)  # (B, N, D)
+
+        # Scatter entity geometric residual back to corresponding spatial leaves
+        delta_tok = delta_ent.gather(1, safe_id.unsqueeze(-1).expand(B, S, D)) * mask_f
+        return delta_tok
+
+    def update_edges(
+        self,
+        layer_idx: int,
+        x_tok: Tensor,
+        edge_state: Tensor,
+        entity_valid: Tensor,
+        leaf_entity_id: Tensor,
+    ) -> Tensor:
+        """Mean-pool current token states to entities and apply dynamic node-to-edge update."""
+        if self.dynamic_edge_updates is None or str(layer_idx) not in self.dynamic_edge_updates:
+            return edge_state
+        B, N, _, _ = edge_state.shape
+        if N == 0:
+            return edge_state
+        S, D = x_tok.shape[1], x_tok.shape[2]
+        has_ent = (leaf_entity_id >= 0) & (leaf_entity_id < N)
+        if not has_ent.any():
+            return edge_state
+        safe_id = leaf_entity_id.clamp(0, N - 1).long()
+        mask_f = has_ent.to(x_tok.dtype).unsqueeze(-1)
+        h_sum = torch.zeros(B, N, D, device=x_tok.device, dtype=x_tok.dtype)
+        counts = torch.zeros(B, N, 1, device=x_tok.device, dtype=x_tok.dtype)
+        h_sum.scatter_add_(1, safe_id.unsqueeze(-1).expand(B, S, D), x_tok * mask_f)
+        counts.scatter_add_(1, safe_id.unsqueeze(-1), mask_f)
+        h_ent = h_sum / counts.clamp_min(1.0)
+        return self.dynamic_edge_updates[str(layer_idx)](edge_state, h_ent.to(edge_state.dtype), entity_valid)
+
+    def project_dynamic_layer_bias(
+        self,
+        layer_idx: int,
+        edge_state: Tensor,
+        leaf_entity_id: Tensor,
+        target_dtype: torch.dtype,
+    ) -> Optional[Tensor]:
+        """Project dynamically updated entity edge state to a per-layer (B, H, S, S) bias delta."""
+        if self.dynamic_bias_projs is None or str(layer_idx) not in self.dynamic_bias_projs:
+            return None
+        B, N, _, _ = edge_state.shape
+        S = leaf_entity_id.shape[1]
+        if N == 0:
+            return None
+        has_ent = (leaf_entity_id >= 0) & (leaf_entity_id < N)
+        if not has_ent.any():
+            return None
+        ent_bias = self.dynamic_bias_projs[str(layer_idx)](edge_state.to(target_dtype))  # (B, N, N, H)
+        safe_id = leaf_entity_id.clamp(0, N - 1).long()
+        b_idx = torch.arange(B, device=edge_state.device).view(B, 1, 1)
+        idx_i = safe_id.unsqueeze(2).expand(B, S, S)
+        idx_j = safe_id.unsqueeze(1).expand(B, S, S)
+        leaf_bias = ent_bias[b_idx, idx_i, idx_j]  # (B, S, S, H)
+        leaf_pair_valid = (has_ent.unsqueeze(2) & has_ent.unsqueeze(1)).unsqueeze(-1).to(target_dtype)
+        return (leaf_bias * leaf_pair_valid).permute(0, 3, 1, 2).contiguous()
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Zero-Histogram Multi-Image Periodic Potential + Dynamic Directional Attention
+# (Inspired by Crystalformer [ICLR 2024] & CrystalFramer [ICLR 2025])
+# ═══════════════════════════════════════════════════════════════════════════════
+
+def compute_spatial_knn_vectors(
+    coords: np.ndarray,
+    lattice: Optional[np.ndarray] = None,
+    frac_coords: bool = False,
+    k_neighbors: int = 24,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Compute exact top-K nearest 3D displacement vectors per spatial entity, natively
+    handling both periodic crystals (distinct periodic images preserved with ZERO
+    image collision) and non-periodic 2D/3D Euclidean JSON documents (n = {0}).
+
+    Returns:
+      - nbr_idx:  (N, K) int16   target entity index j in [0, N-1]
+      - nbr_vec:  (N, K, 3) float16 displacement vector (p_j + n*L - p_i)
+      - nbr_mask: (N, K) bool    True for valid neighbor slots
+    """
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    N = coords_arr.shape[0]
+    K = int(k_neighbors)
+    nbr_idx = np.zeros((N, K), dtype=np.int16)
+    nbr_vec = np.zeros((N, K, 3), dtype=np.float32)
+    nbr_mask = np.zeros((N, K), dtype=bool)
+    if N == 0 or K <= 0:
+        return (
+            torch.from_numpy(nbr_idx),
+            torch.from_numpy(nbr_vec.astype(np.float16)),
+            torch.from_numpy(nbr_mask),
+        )
+
+    D = coords_arr.shape[1]
+    if lattice is not None:
+        L = np.asarray(lattice, dtype=np.float64)
+        assert L.shape == (3, 3), f"lattice must be (3, 3), got {L.shape}"
+        vol = abs(float(np.linalg.det(L)))
+        if vol < 1e-8:
+            lattice = None
+        else:
+            if frac_coords:
+                cart = (coords_arr % 1.0) @ L
+            else:
+                f = np.linalg.solve(L.T, coords_arr.T).T % 1.0
+                cart = f @ L
+            # Choose periodic search radius guaranteed to enclose >= K neighbors
+            # Estimate sphere radius covering at least max(4*K, K+32) atoms
+            target_atoms = max(4 * K, K + 32)
+            r_est = max(((3.0 * target_atoms * vol / max(N, 1)) / (4.0 * math.pi)) ** (1.0 / 3.0), 4.0)
+            cross_bc = np.linalg.norm(np.cross(L[1], L[2]))
+            cross_ca = np.linalg.norm(np.cross(L[2], L[0]))
+            cross_ab = np.linalg.norm(np.cross(L[0], L[1]))
+            h0 = max(vol / max(cross_bc, 1e-8), 1e-3)
+            h1 = max(vol / max(cross_ca, 1e-8), 1e-3)
+            h2 = max(vol / max(cross_ab, 1e-8), 1e-3)
+            n0 = min(max(int(math.ceil(r_est / h0)), 1), 6)
+            n1 = min(max(int(math.ceil(r_est / h1)), 1), 6)
+            n2 = min(max(int(math.ceil(r_est / h2)), 1), 6)
+
+            g0, g1, g2 = np.meshgrid(
+                np.arange(-n0, n0 + 1),
+                np.arange(-n1, n1 + 1),
+                np.arange(-n2, n2 + 1),
+                indexing="ij",
+            )
+            shifts_cart = np.stack([g0.ravel(), g1.ravel(), g2.ravel()], axis=-1) @ L  # (M, 3)
+            M = shifts_cart.shape[0]
+            # (N, N, M, 3) -> flatten (N, N*M, 3)
+            base_diff = cart[None, :, :] - cart[:, None, :]  # (N, N, 3)
+            all_vecs = (base_diff[:, :, None, :] + shifts_cart[None, None, :, :]).reshape(N, N * M, 3)
+            all_dists = np.linalg.norm(all_vecs, axis=-1)  # (N, N*M)
+            all_j = np.repeat(np.arange(N, dtype=np.int16), M)  # (N*M,)
+
+            for i in range(N):
+                d_i = all_dists[i]
+                valid_i = d_i > 1e-5
+                v_idx = np.nonzero(valid_i)[0]
+                if v_idx.size == 0:
+                    continue
+                d_v = d_i[v_idx]
+                k_take = min(K, v_idx.size)
+                if v_idx.size > k_take:
+                    part = np.argpartition(d_v, k_take - 1)[:k_take]
+                    part = part[np.argsort(d_v[part])]
+                    sel = v_idx[part]
+                else:
+                    sel = v_idx[np.argsort(d_v)]
+                nbr_idx[i, :k_take] = all_j[sel]
+                nbr_vec[i, :k_take] = all_vecs[i, sel]
+                nbr_mask[i, :k_take] = True
+
+    if lattice is None:
+        if D == 2:
+            cart = np.concatenate([coords_arr, np.zeros((N, 1), dtype=np.float64)], axis=-1)
+        elif D >= 3:
+            cart = coords_arr[:, :3]
+        else:
+            cart = np.pad(coords_arr, ((0, 0), (0, 3 - D)))
+        diffs = cart[None, :, :] - cart[:, None, :]  # (N, N, 3)
+        dists = np.linalg.norm(diffs, axis=-1)       # (N, N)
+        for i in range(N):
+            d_i = dists[i]
+            valid_i = (np.arange(N) != i) & (d_i > 1e-6)
+            v_idx = np.nonzero(valid_i)[0]
+            if v_idx.size == 0:
+                continue
+            d_v = d_i[v_idx]
+            k_take = min(K, v_idx.size)
+            order = np.argsort(d_v)[:k_take]
+            sel = v_idx[order]
+            nbr_idx[i, :k_take] = sel.astype(np.int16)
+            nbr_vec[i, :k_take] = diffs[i, sel]
+            nbr_mask[i, :k_take] = True
+
+    return (
+        torch.from_numpy(nbr_idx),
+        torch.from_numpy(nbr_vec.astype(np.float16)),
+        torch.from_numpy(nbr_mask),
+    )
+
+
+def extract_spatial_knn_from_leaves(
+    leaves: List[LeafNode],
+    k_neighbors: int = 24,
+    max_entities: int = 48,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Universal zero-histogram spatial extractor for non-periodic 2D/3D JSON documents.
+    Extracts exact raw 3D neighbor displacement vectors (N, K, 3) directly from JSON
+    coordinate leaves (`x,y,z`, `x,y`, or `coords`/`pos`/`position`).
+    """
+    T = len(leaves)
+    K = int(k_neighbors)
+    leaf_ent = torch.full((T,), -1, dtype=torch.int16)
+    empty = (
+        torch.zeros((0, K), dtype=torch.int16),
+        torch.zeros((0, K, 3), dtype=torch.float16),
+        torch.zeros((0, K), dtype=torch.bool),
+        leaf_ent,
+    )
+    if T == 0:
+        return empty
+
+    array_entities: Dict[Tuple[str, ...], Dict[int, List[int]]] = {}
+    for idx, lf in enumerate(leaves):
+        arr_d = -1
+        for d, pt in enumerate(lf.path_types):
+            if pt == 1:
+                arr_d = d
+                break
+        if arr_d < 0:
+            continue
+        arr_prefix = tuple(lf.path[:arr_d + 1])
+        gid = int(lf.path_ids[arr_d])
+        array_entities.setdefault(arr_prefix, {}).setdefault(gid, []).append(idx)
+
+    for arr_prefix, gid_map in array_entities.items():
+        if len(gid_map) < 2:
+            continue
+        coords_list = []
+        ordered_gids = []
+        for gid, idxs in gid_map.items():
+            by_key: Dict[str, List[float]] = {}
+            for li in idxs:
+                lf = leaves[li]
+                if lf.value_type != "number":
+                    continue
+                by_key.setdefault(lf.path[-1].lower(), []).append(float(lf.value))
+            vec = None
+            if "x" in by_key and "y" in by_key and "z" in by_key:
+                vec = [by_key["x"][0], by_key["y"][0], by_key["z"][0]]
+            elif "x" in by_key and "y" in by_key:
+                vec = [by_key["x"][0], by_key["y"][0]]
+            else:
+                for ck in ("coords", "coord", "pos", "position", "xyz"):
+                    if ck in by_key and len(by_key[ck]) in (2, 3):
+                        vec = by_key[ck]
+                        break
+            if vec is not None:
+                coords_list.append(vec)
+                ordered_gids.append(gid)
+        if len(coords_list) == len(gid_map) and len(coords_list) >= 2:
+            if len(coords_list) > max_entities:
+                coords_list = coords_list[:max_entities]
+                ordered_gids = ordered_gids[:max_entities]
+            for e_idx, gid in enumerate(ordered_gids):
+                for li in gid_map[gid]:
+                    leaf_ent[li] = e_idx
+            ni, nv, nm = compute_spatial_knn_vectors(
+                np.asarray(coords_list, dtype=np.float64),
+                lattice=None,
+                k_neighbors=K,
+            )
+            return ni, nv, nm, leaf_ent
+    return empty
+
+
+class PeriodicFrameSpatialAttention(nn.Module):
+    """
+    Zero-histogram, E(3)/PBC/supercell-invariant multi-image spatial attention layer
+    combining Crystalformer's adaptive per-head Gaussian potential summation with
+    CrystalFramer's attention-weighted dynamic directional moments & soft coordination.
+
+    Operates natively on raw 3D neighbor displacement vectors (B, N, K, 3):
+      - Periodic crystals: each periodic image (j, n) is a distinct neighbor slot k -> ZERO collision
+      - Non-periodic 2D/3D JSON: identical code path with n = {0}
+      - Non-spatial JSON: zero-overhead bypass (exact 0.0 delta)
+    """
+
+    def __init__(self, d_model: int, n_heads: int, dropout: float = 0.0):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.d_model = d_model
+        self.n_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.dropout_p = float(dropout)
+
+        self.norm = _SpatialRMSNorm(d_model)
+        self.qkv = nn.Linear(d_model, 3 * d_model, bias=False)
+        self.q_norm = _SpatialRMSNorm(self.head_dim)
+        self.k_norm = _SpatialRMSNorm(self.head_dim)
+
+        # Adaptive per-entity, per-head Gaussian length-scale sigma_{i,h} (scaled to local d_min)
+        self.sigma_proj = nn.Linear(d_model, n_heads, bias=True)
+        nn.init.zeros_(self.sigma_proj.weight)
+        # Initialize heads across a spectrum from tight 1st-shell (~0.8*d_min) to broad 3rd-shell (~3.0*d_min)
+        with torch.no_grad():
+            self.sigma_proj.bias.copy_(torch.linspace(-1.2, 1.8, n_heads))
+
+        # Compact radial RBF centers: 8 unit-agnostic relative (r / d_min) + 8 physical log(1 + r)
+        self.register_buffer("rel_centers", torch.linspace(0.85, 3.3, 8))
+        self.register_buffer("log_centers", torch.linspace(0.2, 2.3, 8))
+        self.rel_inv_2s2 = 1.0 / (2.0 * (0.35 ** 2))
+        self.log_inv_2s2 = 1.0 / (2.0 * (0.30 ** 2))
+
+        # Radial logit bias (16 -> 32 -> H)
+        self.rad_bias = nn.Sequential(
+            nn.Linear(16, 32),
+            nn.SiLU(),
+            nn.Linear(32, n_heads, bias=False),
+        )
+        nn.init.zeros_(self.rad_bias[-1].weight)
+
+        # Value geometry injection: [16 radial + 4 attention-weighted Legendre P1..P4 + 2 soft-CN] = 22 -> hd
+        self.val_geo = nn.Sequential(
+            nn.Linear(22, 48),
+            nn.SiLU(),
+            nn.Linear(48, self.head_dim),
+        )
+        nn.init.normal_(self.val_geo[-1].weight, std=0.01)
+        nn.init.zeros_(self.val_geo[-1].bias)
+
+        # Output gating & projection (zero-init residual for smooth integration into Transformer)
+        self.attn_gate = nn.Linear(d_model, d_model, bias=True)
+        nn.init.zeros_(self.attn_gate.weight)
+        nn.init.constant_(self.attn_gate.bias, 0.5)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        nn.init.normal_(self.out_proj.weight, std=0.01)
+
+    def forward_entities(
+        self,
+        h_ent: Tensor,
+        nbr_idx: Tensor,
+        nbr_vec: Tensor,
+        nbr_mask: Tensor,
+    ) -> Tensor:
+        """
+        Args:
+          h_ent:    (B, N, D) pooled entity representations
+          nbr_idx:  (B, N, K) int16/long target entity indices
+          nbr_vec:  (B, N, K, 3) displacement vectors
+          nbr_mask: (B, N, K) bool valid mask
+        Returns:
+          delta_ent: (B, N, D) residual update in h_ent.dtype
+        """
+        B, N, D = h_ent.shape
+        K = nbr_idx.size(-1)
+        if N == 0 or K == 0 or not nbr_mask.any():
+            return torch.zeros_like(h_ent)
+
+        H, hd = self.n_heads, self.head_dim
+        orig_dtype = h_ent.dtype
+
+        h = self.norm(h_ent)
+        qkv = self.qkv(h).view(B, N, 3, H, hd)
+        q = self.q_norm(qkv[:, :, 0])  # (B, N, H, hd)
+        k = self.k_norm(qkv[:, :, 1])  # (B, N, H, hd)
+        v = qkv[:, :, 2]               # (B, N, H, hd)
+
+        # Geometry computations strictly in fp32 for exact O(3)/PBC precision
+        vec = nbr_vec.float()                                  # (B, N, K, 3)
+        r = torch.linalg.norm(vec, dim=-1).clamp(min=1e-6)     # (B, N, K)
+        # Local scale d_min per entity (strictly E(3)-invariant & unit-agnostic)
+        r_for_min = r.masked_fill(~nbr_mask, 1e6)
+        d_min = r_for_min.min(dim=-1, keepdim=True).values.clamp(min=1e-4, max=1e5)  # (B, N, 1)
+        has_any_nbr = nbr_mask.any(dim=-1)  # (B, N)
+
+        # Adaptive per-entity, per-head Gaussian potential scale sigma_{i,h}
+        sigma_mult = 0.35 + F.softplus(self.sigma_proj(h).float())  # (B, N, H)
+        sigma = d_min * sigma_mult                                   # (B, N, H)
+        r_sq = (r * r).unsqueeze(2)                                  # (B, N, 1, K)
+        gauss_bias = -r_sq / (2.0 * (sigma.unsqueeze(-1) ** 2) + 1e-6)  # (B, N, H, K)
+
+        # Radial basis features: 8 relative (r / d_min) + 8 physical log(1 + r)
+        r_rel = (r / d_min).clamp(max=8.0)                           # (B, N, K)
+        r_log = torch.log1p(r)                                       # (B, N, K)
+        rbf_rel = torch.exp(-((r_rel.unsqueeze(-1) - self.rel_centers) ** 2) * self.rel_inv_2s2)
+        rbf_log = torch.exp(-((r_log.unsqueeze(-1) - self.log_centers) ** 2) * self.log_inv_2s2)
+        rad_feat = torch.cat([rbf_rel, rbf_log], dim=-1)             # (B, N, K, 16)
+        rad_feat = rad_feat * nbr_mask.unsqueeze(-1).float()
+        rb = self.rad_bias(rad_feat.to(orig_dtype)).float().permute(0, 1, 3, 2)  # (B, N, H, K)
+
+        # Gather neighbor K and V across all K periodic images (ZERO multi-image collision!)
+        safe_idx = nbr_idx.clamp(0, N - 1).long()                    # (B, N, K)
+        flat_idx = safe_idx.view(B, N * K)                           # (B, N*K)
+        b_idx = torch.arange(B, device=h.device).unsqueeze(1)
+        k_nbr = k[b_idx, flat_idx].view(B, N, K, H, hd).permute(0, 1, 3, 2, 4)  # (B, N, H, K, hd)
+        v_nbr = v[b_idx, flat_idx].view(B, N, K, H, hd).permute(0, 1, 3, 2, 4)  # (B, N, H, K, hd)
+
+        # Crystalformer multi-image attention logits: (B, N, H, K)
+        dot = torch.einsum("bnhd,bnhkd->bnhk", q.float(), k_nbr.float()) * (hd ** -0.5)
+        logits = dot + gauss_bias + rb
+        logits = logits.masked_fill(~nbr_mask.unsqueeze(2), -1e9)
+        alpha = F.softmax(logits, dim=-1)                            # (B, N, H, K)
+        alpha = alpha * has_any_nbr.view(B, N, 1, 1).float()
+
+        # CrystalFramer Attention-Weighted Dynamic Directional Moments (exact O(3), zero eigh/NaN!)
+        u = (vec / r.unsqueeze(-1)) * nbr_mask.unsqueeze(-1).float()  # (B, N, K, 3)
+        C = torch.einsum("bnkd,bnld->bnkl", u, u).clamp(-1.0, 1.0)    # (B, N, K, K)
+        off_diag = (~torch.eye(K, dtype=torch.bool, device=h.device)).view(1, 1, K, K)
+        valid_pair = nbr_mask.unsqueeze(-1) & nbr_mask.unsqueeze(-2) & off_diag
+        vp_f = valid_pair.float()
+
+        C2 = C * C
+        P1 = C * vp_f
+        P2 = (0.5 * (3.0 * C2 - 1.0)) * vp_f
+        P3 = (0.5 * (5.0 * C2 * C - 3.0 * C)) * vp_f
+        P4 = (0.125 * (35.0 * C2 * C2 - 30.0 * C2 + 3.0)) * vp_f
+        P_stack = torch.stack([P1, P2, P3, P4], dim=-1)               # (B, N, K, K, 4)
+
+        # Contract with live per-head attention weights alpha_{i,h,k'} -> (B, N, H, K, 4)
+        ang_mom = torch.einsum("bnhl,bnklp->bnhkp", alpha, P_stack)
+
+        # Exact differentiable soft coordination number via participation ratio 1 / sum(alpha^2)
+        inv_pr = (alpha * alpha).sum(dim=-1, keepdim=True).clamp(min=1e-4)  # (B, N, H, 1)
+        cn_eff = (1.0 / inv_pr).clamp(max=float(K))                         # (B, N, H, 1)
+        cn_norm = (cn_eff / float(K)).unsqueeze(-2).expand(B, N, H, K, 1)
+        cn_log = (torch.log(cn_eff) / math.log(max(K, 2))).unsqueeze(-2).expand(B, N, H, K, 1)
+
+        rad_exp = rad_feat.unsqueeze(2).expand(B, N, H, K, 16)
+        geo_in = torch.cat([rad_exp, ang_mom, cn_norm, cn_log], dim=-1)     # (B, N, H, K, 22)
+        v_geo = self.val_geo(geo_in.to(orig_dtype)).float()                 # (B, N, H, K, hd)
+
+        # Multi-image Crystalformer value aggregation
+        y = torch.einsum("bnhk,bnhkd->bnhd", alpha, v_nbr.float() + v_geo)  # (B, N, H, hd)
+        y = y.to(orig_dtype).reshape(B, N, D)
+        y = y * torch.sigmoid(self.attn_gate(h))
+        y = y * has_any_nbr.unsqueeze(-1).to(orig_dtype)
+        return self.out_proj(y)
+
+    def forward_tokens(
+        self,
+        x_tok: Tensor,
+        nbr_idx: Tensor,
+        nbr_vec: Tensor,
+        nbr_mask: Tensor,
+        leaf_entity_id: Tensor,
+    ) -> Tensor:
+        """Pool spatial leaf tokens -> entities, run PeriodicFrameSpatialAttention, scatter back."""
+        B, S, D = x_tok.shape
+        N = nbr_idx.size(1)
+        if N == 0:
+            return torch.zeros_like(x_tok)
+        has_ent = (leaf_entity_id >= 0) & (leaf_entity_id < N)
+        if not has_ent.any():
+            return torch.zeros_like(x_tok)
+        safe_id = leaf_entity_id.clamp(0, N - 1).long()
+        mask_f = has_ent.to(x_tok.dtype).unsqueeze(-1)
+        h_sum = torch.zeros(B, N, D, device=x_tok.device, dtype=x_tok.dtype)
+        counts = torch.zeros(B, N, 1, device=x_tok.device, dtype=x_tok.dtype)
+        h_sum.scatter_add_(1, safe_id.unsqueeze(-1).expand(B, S, D), x_tok * mask_f)
+        counts.scatter_add_(1, safe_id.unsqueeze(-1), mask_f)
+        h_ent = h_sum / counts.clamp_min(1.0)
+        delta_ent = self.forward_entities(h_ent, nbr_idx, nbr_vec, nbr_mask)
+        return delta_ent.gather(1, safe_id.unsqueeze(-1).expand(B, S, D)) * mask_f

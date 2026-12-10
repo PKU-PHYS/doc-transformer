@@ -20,6 +20,7 @@ class TokenEmbedding(nn.Module):
         self.d_model = config.d_model
         self.frozen_lm_dim = config.frozen_lm_dim
         
+        self.balanced_norm = config.use_balanced_emb_norm
         self.value_encoder = ValueEncoder(
             d_model=config.d_model,
             frozen_lm_dim=config.frozen_lm_dim,
@@ -28,12 +29,22 @@ class TokenEmbedding(nn.Module):
             exponent_min=config.exponent_min,
             exponent_max=config.exponent_max,
             numeric_path_film=config.numeric_path_film,
+            use_plr_numeric=config.use_plr_numeric,
+            use_mlp_text_proj=config.use_mlp_text_proj,
+            balanced_norm=config.use_balanced_emb_norm,
         )
         
         self.path_encoder = GRUPathEncoder(
             frozen_lm_dim=config.frozen_lm_dim,
             d_model=config.d_model,
+            balanced_norm=config.use_balanced_emb_norm,
         )
+        if self.balanced_norm:
+            self.val_out_norm = nn.LayerNorm(config.d_model)
+            self.path_out_norm = nn.LayerNorm(config.d_model)
+        else:
+            self.val_out_norm = None
+            self.path_out_norm = None
 
     def forward(self, leaves: List[LeafNode], frozen_lm: FrozenLM) -> Tensor:
         """
@@ -120,12 +131,16 @@ class TokenEmbedding(nn.Module):
 
         node_types = [l.value_type for l in leaves]
         raw_values = [l.value for l in leaves]
+        if self.path_out_norm is not None:
+            path_embs = self.path_out_norm(path_embs)
         val_embs = self.value_encoder(
             node_types,
             raw_values,
             lm_embeddings=lm_value_embs,
             path_context=path_embs if self.value_encoder.numeric_path_film else None,
         )
+        if self.val_out_norm is not None:
+            val_embs = self.val_out_norm(val_embs)
         
         # ── 最终求和（值 + 路径，组信息由结构偏置在注意力层提供）──
         return val_embs + path_embs

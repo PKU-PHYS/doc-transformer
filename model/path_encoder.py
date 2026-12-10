@@ -15,12 +15,20 @@ class GRUPathEncoder(nn.Module):
     - 对短路径（Stage 0 深度 2）信号传播高效
     - node_type_emb 显式区分 Dict Key 与 Array Instance
     """
-    def __init__(self, frozen_lm_dim: int, d_model: int):
+    def __init__(self, frozen_lm_dim: int, d_model: int, balanced_norm: bool = False):
         super().__init__()
         self.frozen_lm_dim = frozen_lm_dim
+        self.balanced_norm = balanced_norm
 
         # 节点类型嵌入 (0: Dict Key, 1: Array Instance)
         self.node_type_emb = nn.Embedding(2, frozen_lm_dim)
+        if balanced_norm:
+            # FrozenLM 输出单位范数向量 (‖x‖=1 → RMS≈1/√d)；将路径文本拉到单位 RMS，
+            # node_type_emb 设为温和标签尺度 (std=0.2)，避免 20× 饱和 GRU 门控并淹没键名语义
+            nn.init.normal_(self.node_type_emb.weight, std=0.2)
+            self.text_rms_scale = frozen_lm_dim ** 0.5
+        else:
+            self.text_rms_scale = 1.0
 
         # GRU 的输入 = 文本特征 + 类型嵌入 (frozen_lm_dim)
         # 隐藏状态 = 路径编码 (d_model)
@@ -49,7 +57,10 @@ class GRUPathEncoder(nn.Module):
 
         # 融合节点类型信息到文本特征
         type_bias = self.node_type_emb(path_types)       # (N, max_L, frozen_lm_dim)
-        fused_input = path_text_embs + type_bias          # (N, max_L, frozen_lm_dim)
+        if self.balanced_norm:
+            fused_input = path_text_embs * self.text_rms_scale + type_bias
+        else:
+            fused_input = path_text_embs + type_bias     # (N, max_L, frozen_lm_dim)
 
         # Padded GRU：直接在规整张量上跑，让 cuDNN 使用批量并行 kernel
         # （比 pack_sequence 的 backward 快 ~1000x）

@@ -124,6 +124,12 @@ _MATBENCH_OPTIONS = [
     ("--add-rich-element-props", {"action": argparse.BooleanOptionalAction, "default": None,
                                   "help": "[Matbench] Add periodic-table constants (Z, row, group, mendeleev, radius, molar_vol, valence s/p/d/f, en, ie, ea)"},
      "add_rich_element_props"),
+    ("--add-wyckoff-sites", {"action": argparse.BooleanOptionalAction, "default": None,
+                             "help": "[Matbench] Add E(3)- & supercell-invariant symmetry-inequivalent Wyckoff site environments"},
+     "add_wyckoff_sites"),
+    ("--add-spatial-sites", {"action": argparse.BooleanOptionalAction, "default": None,
+                             "help": "[Matbench] Add primitive-cell spatial sites + E(3)/PBC/supercell-invariant 3D pairwise radial+angular geometry"},
+     "add_spatial_sites"),
 ]
 
 # option_key → cache_tag 后缀
@@ -145,6 +151,8 @@ _OPTION_CACHE_TAGS = {
     "add_comp_angles": "_cangles",
     "add_bond_stats": "_bstats",
     "add_rich_element_props": "_relprops",
+    "add_wyckoff_sites": "_wyck",
+    "add_spatial_sites": "_spatial",
 }
 
 

@@ -12,6 +12,7 @@
 """
 
 import os
+import math
 import time
 import json
 import random
@@ -27,9 +28,10 @@ from transformers import get_cosine_schedule_with_warmup
 from torch.utils.data import DataLoader
 from torch.utils.tensorboard import SummaryWriter
 
-from config import ModelConfig, TrainConfig, MODEL_PRESETS, get_configs
+from config import ModelConfig, TrainConfig, MODEL_PRESETS, ARCH_PRESETS, get_configs
 from model.frozen_lm import FrozenLM
 from model.document_transformer import DocumentTransformer
+from model.muon import HybridMuonAdamW
 from data.base import collate_fn
 from data.tabular import TabularDataset, TableLoader
 from eval import evaluate
@@ -39,11 +41,9 @@ from eval import evaluate
 SEED = 42
 
 
-def fit_train_iqr_scaler(dataset):
-    """Fit (median, IQR) strictly on training-split numeric targets (zero val/test leakage)."""
-    import numpy as np
+def _extract_train_numeric_targets(dataset):
     if hasattr(dataset, "_all_leaves") and hasattr(dataset, "_target_indices"):
-        vals = [
+        return [
             float(leaves[tidx].value)
             for leaves, tidx in zip(dataset._all_leaves, dataset._target_indices)
             if 0 <= tidx < len(leaves) and leaves[tidx].value_type == "number"
@@ -51,16 +51,21 @@ def fit_train_iqr_scaler(dataset):
     elif hasattr(dataset, "loader") and hasattr(dataset.loader, "df") and hasattr(dataset.loader, "target_col"):
         tcol = dataset.loader.target_col
         if tcol in getattr(dataset.loader, "numeric_cols", []):
-            vals = [float(v) for v in dataset.loader.df[tcol].dropna().tolist()]
-        else:
-            vals = []
-    else:
-        vals = []
-        for idx in range(len(dataset)):
-            masks = dataset[idx][1]
-            for truth_val, truth_type in masks.values():
-                if truth_type == "number":
-                    vals.append(float(truth_val))
+            return [float(v) for v in dataset.loader.df[tcol].dropna().tolist()]
+        return []
+    vals = []
+    for idx in range(len(dataset)):
+        masks = dataset[idx][1]
+        for truth_val, truth_type in masks.values():
+            if truth_type == "number":
+                vals.append(float(truth_val))
+    return vals
+
+
+def fit_train_iqr_scaler(dataset):
+    """Fit (median, IQR) strictly on training-split numeric targets (zero val/test leakage)."""
+    import numpy as np
+    vals = _extract_train_numeric_targets(dataset)
     if not vals:
         return 0.0, 1.0, 0
     arr = np.asarray(vals, dtype=np.float64)
@@ -71,6 +76,59 @@ def fit_train_iqr_scaler(dataset):
         std = float(np.std(arr))
         iqr = std if std > 1e-12 else 1.0
     return med, iqr, len(arr)
+
+
+def fit_train_hl_gauss_bounds(dataset, med: float, iqr: float):
+    """Fit HL-Gauss asinh(z) bin bounds strictly on training-split numeric targets."""
+    import numpy as np
+    vals = _extract_train_numeric_targets(dataset)
+    if not vals:
+        return -3.0, 3.0
+    arr = np.asarray(vals, dtype=np.float64)
+    u = np.arcsinh((arr - med) / max(iqr, 1e-12))
+    u_min = float(np.min(u))
+    u_max = float(np.max(u))
+    span = max(u_max - u_min, 1.0)
+    pad = 0.1 * span
+    return u_min - pad, u_max + pad
+
+
+class ModelEMA:
+    """Clean single-decay Exponential Moving Average over trainable parameters."""
+    def __init__(self, model: torch.nn.Module, decay: float):
+        self.decay = float(decay)
+        self.num_updates = 0
+        self.shadow = {
+            name: p.detach().clone().float()
+            for name, p in model.named_parameters()
+            if p.requires_grad
+        }
+        self._backup = None
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module):
+        self.num_updates += 1
+        d = min(self.decay, (1.0 + self.num_updates) / (10.0 + self.num_updates))
+        for name, p in model.named_parameters():
+            if name in self.shadow:
+                self.shadow[name].lerp_(p.detach().float(), 1.0 - d)
+
+    @torch.no_grad()
+    def apply_to(self, model: torch.nn.Module):
+        self._backup = {}
+        for name, p in model.named_parameters():
+            if name in self.shadow:
+                self._backup[name] = p.detach().clone()
+                p.data.copy_(self.shadow[name].to(dtype=p.dtype, device=p.device))
+
+    @torch.no_grad()
+    def restore(self, model: torch.nn.Module):
+        if self._backup is None:
+            return
+        for name, p in model.named_parameters():
+            if name in self._backup:
+                p.data.copy_(self._backup[name])
+        self._backup = None
 
 
 def set_seed(seed: int):
@@ -265,6 +323,40 @@ def _log_sample_case(model, out, batched_leaves, batched_masks,
 
 
 
+class LengthBucketBatchSampler(torch.utils.data.Sampler):
+    """Groups similar-length documents into batches to eliminate padding waste (~1.5-1.8x speedup)
+    while shuffling within mega-buckets and across batches every epoch for SGD/Muon variance."""
+    def __init__(self, lengths, batch_size: int, shuffle: bool = True, bucket_mult: int = 16):
+        self.lengths = list(lengths)
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle)
+        self.bucket_mult = max(1, int(bucket_mult))
+
+    def __iter__(self):
+        n = len(self.lengths)
+        if not self.shuffle:
+            order = sorted(range(n), key=lambda i: self.lengths[i])
+            for i in range(0, n, self.batch_size):
+                yield order[i:i + self.batch_size]
+            return
+        # Shuffle all indices first, partition into mega-buckets, sort within each mega-bucket,
+        # slice into length-matched batches, then shuffle batch order.
+        indices = torch.randperm(n).tolist()
+        mega = self.batch_size * self.bucket_mult
+        batches = []
+        for start in range(0, n, mega):
+            chunk = indices[start:start + mega]
+            chunk.sort(key=lambda i: self.lengths[i])
+            for j in range(0, len(chunk), self.batch_size):
+                batches.append(chunk[j:j + self.batch_size])
+        batch_order = torch.randperm(len(batches)).tolist()
+        for bi in batch_order:
+            yield batches[bi]
+
+    def __len__(self) -> int:
+        return (len(self.lengths) + self.batch_size - 1) // self.batch_size
+
+
 def train_stage(
     model: DocumentTransformer,
     frozen_lm: FrozenLM,
@@ -282,6 +374,8 @@ def train_stage(
     val_dataset=None,
     test_dataset=None,
     eval_test: bool = False,
+    eval_test_final_only: bool = False,
+    bucket_batching: bool = False,
     eval_metric: str = "rmse",
     log_every: int = 50,
     eval_train_every: int = 1,
@@ -316,27 +410,57 @@ def train_stage(
     # 在此干净基线上，整个 bias_encoder 单独成组、施加 structural_bias_lr_mult 倍率：
     # 这是主动选定的工作点（让零初始化的注意力偏置赶在 backbone 锁死前建立），挂在编码器
     # 角色上而非单个信号，保持 schema-agnostic。bias_encoder 同时免 weight decay。
-    bias_params, no_decay_params, decay_params = [], [], []
+    bias_params, no_decay_params, decay_params, muon_params = [], [], [], []
+    use_muon = (train_config.optimizer == "muon")
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "bias_encoder" in name:
+        if "bias_encoder" in name or "pair_to_biases" in name or "edge_to_bias" in name or "dynamic_bias_projs" in name or "reg_to_" in name or "tok_to_reg" in name:
             bias_params.append(p)
-        elif p.ndim <= 1 or name.endswith(".h0"):
+        elif (
+            p.ndim <= 1
+            or name.endswith(".h0")
+            or name.endswith(".register_tokens")
+            or name == "mask_query_offsets"
+            or name.endswith(".mask_query_offsets")
+            or "depth_mixers" in name
+            or ".b_res" in name
+            or ".lambda_" in name
+        ):
             no_decay_params.append(p)
+        elif use_muon and p.ndim == 2 and (
+            name.startswith("transformer.layers.") or name.startswith("transformer.encoder.")
+        ):
+            muon_params.append(p)
         else:
             decay_params.append(p)
     param_groups = [
-        {"params": decay_params, "weight_decay": train_config.weight_decay, "lr": train_config.lr},
-        {"params": no_decay_params, "weight_decay": 0.0, "lr": train_config.lr},
+        {"params": decay_params, "weight_decay": train_config.weight_decay, "lr": train_config.lr, "use_muon": False},
+        {"params": no_decay_params, "weight_decay": 0.0, "lr": train_config.lr, "use_muon": False},
     ]
+    if muon_params:
+        param_groups.append({
+            "params": muon_params,
+            "weight_decay": train_config.weight_decay,
+            "lr": train_config.muon_lr,
+            "use_muon": True,
+        })
     if bias_params:
         param_groups.append({
             "params": bias_params,
             "weight_decay": 0.0,
             "lr": train_config.lr * train_config.structural_bias_lr_mult,
+            "use_muon": False,
         })
-    optimizer = AdamW(param_groups, lr=train_config.lr, betas=train_config.betas)
+    if use_muon:
+        optimizer = HybridMuonAdamW(param_groups, lr=train_config.lr, betas=train_config.betas)
+        print(f"  🚀 Optimizer: HybridMuonAdamW (muon_tensors={len(muon_params)}, muon_lr={train_config.muon_lr:.2e}, adam_lr={train_config.lr:.2e})")
+    else:
+        optimizer = AdamW(param_groups, lr=train_config.lr, betas=train_config.betas)
+
+    ema = ModelEMA(model, decay=train_config.ema_decay) if train_config.ema_decay > 0.0 else None
+    if ema is not None:
+        print(f"  🌊 ModelEMA enabled (decay={train_config.ema_decay})")
     
     # 预估总步数和 Warmup 步数
     # DataLoader 默认 drop_last=False,len(loader) 是 ceil,这里用 ceil 与之对齐,避免末尾 batch 在 LR=0 下空转
@@ -397,33 +521,64 @@ def train_stage(
         "reason": "",
     }
 
-    loader = DataLoader(
-        dataset,
-        batch_size=train_config.batch_size,
-        shuffle=True,
-        collate_fn=functools.partial(collate_fn, max_tokens=model_config.max_tokens),
-        num_workers=train_config.num_workers,
-    )
+    _collate = functools.partial(collate_fn, max_tokens=model_config.max_tokens)
+    if bucket_batching and hasattr(dataset, "_all_leaves"):
+        train_lengths = [len(lv) for lv in dataset._all_leaves]
+        loader = DataLoader(
+            dataset,
+            batch_sampler=LengthBucketBatchSampler(train_lengths, train_config.batch_size, shuffle=True),
+            collate_fn=_collate,
+            num_workers=train_config.num_workers,
+        )
+        print(f"  📦 Length-bucketed batching enabled (avg_len={sum(train_lengths)/max(1,len(train_lengths)):.1f})")
+    else:
+        loader = DataLoader(
+            dataset,
+            batch_size=train_config.batch_size,
+            shuffle=True,
+            collate_fn=_collate,
+            num_workers=train_config.num_workers,
+        )
 
     val_loader = None
     if val_dataset is not None:
-        val_loader = DataLoader(
-            val_dataset,
-            batch_size=train_config.batch_size,
-            shuffle=False,
-            collate_fn=functools.partial(collate_fn, max_tokens=model_config.max_tokens),
-            num_workers=0,
-        )
+        if bucket_batching and hasattr(val_dataset, "_all_leaves"):
+            val_lengths = [len(lv) for lv in val_dataset._all_leaves]
+            val_loader = DataLoader(
+                val_dataset,
+                batch_sampler=LengthBucketBatchSampler(val_lengths, train_config.batch_size, shuffle=False),
+                collate_fn=_collate,
+                num_workers=0,
+            )
+        else:
+            val_loader = DataLoader(
+                val_dataset,
+                batch_size=train_config.batch_size,
+                shuffle=False,
+                collate_fn=_collate,
+                num_workers=0,
+            )
 
     test_loader = None
     if eval_test and test_dataset is not None:
-        test_loader = DataLoader(
-            test_dataset,
-            batch_size=train_config.batch_size,
-            shuffle=False,
-            collate_fn=functools.partial(collate_fn, max_tokens=model_config.max_tokens),
-            num_workers=0,
-        )
+        if bucket_batching and hasattr(test_dataset, "_all_leaves"):
+            test_lengths = [len(lv) for lv in test_dataset._all_leaves]
+            test_loader = DataLoader(
+                test_dataset,
+                batch_sampler=LengthBucketBatchSampler(test_lengths, train_config.batch_size, shuffle=False),
+                collate_fn=_collate,
+                num_workers=0,
+            )
+        else:
+            test_loader = DataLoader(
+                test_dataset,
+                batch_size=train_config.batch_size,
+                shuffle=False,
+                collate_fn=_collate,
+                num_workers=0,
+            )
+
+    best_val_weights_cpu = None
 
     epoch = start_epoch - 1
     for epoch in range(start_epoch, max_epochs):
@@ -433,6 +588,15 @@ def train_stage(
         epoch_loss = 0.0
         n_batches = 0
 
+        # Cosine-annealed HL-Gauss auxiliary weight (captures early distributional basin without late entropy floor)
+        eff_hl_weight = model_config.hl_gauss_weight
+        if eff_hl_weight > 0.0 and model_config.hl_gauss_anneal_frac > 0.0:
+            anneal_epochs = max(1.0, max_epochs * model_config.hl_gauss_anneal_frac)
+            if epoch >= anneal_epochs:
+                eff_hl_weight = 0.0
+            else:
+                eff_hl_weight = eff_hl_weight * 0.5 * (1.0 + math.cos(math.pi * (epoch / anneal_epochs)))
+
         for batch_idx, (batched_leaves, batched_masks, padding_mask, bias_indices) in enumerate(loader):
             padding_mask = padding_mask.to(device)
             bias_indices = {k: v.to(device) for k, v in bias_indices.items()}
@@ -441,13 +605,18 @@ def train_stage(
             
             with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
                 out = model(batched_leaves, padding_mask, bias_indices=bias_indices)
-                loss = model.compute_loss(out, batched_leaves, batched_masks)
+                loss = model.compute_loss(
+                    out, batched_leaves, batched_masks,
+                    hl_gauss_weight_override=eff_hl_weight,
+                )
 
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
             scaler.update()
+            if ema is not None:
+                ema.update(model)
 
             batch_loss = loss.item()
             epoch_loss += batch_loss
@@ -517,41 +686,51 @@ def train_stage(
             if writer is not None:
                 writer.add_scalar(f"{stage_name}/{train_metric_name}", train_score, epoch + 1)
 
-        # ── Validation 评估（Matbench 优化阶段只看 val,不碰 held-out test）──
+        # ── Validation & Test 评估（启用 EMA 时使用 EMA 权重严格按 val 选点，不碰 held-out test）──
         val_score = None
-        if val_loader is not None:
-            val_score = evaluate(model, val_loader, device, metric=eval_metric)
-            val_metric_name = f"val_{eval_metric}"
-            stage_log.setdefault(val_metric_name, []).append(val_score)
-            if writer is not None:
-                writer.add_scalar(f"{stage_name}/{val_metric_name}", val_score, epoch + 1)
-            if val_score < stage_log["best_val_metric"]:
-                stage_log["best_val_metric"] = val_score
-                stage_log["best_val_epoch"] = epoch + 1
-                save_checkpoint(
-                    model,
-                    f"{stage_name}_best_val",
-                    checkpoint_dir,
-                    log=stage_log,
-                    optimizer=optimizer,
-                    scheduler=scheduler,
-                    scaler=scaler,
-                    epoch=epoch + 1,
-                    best_loss=best_loss,
-                    stage_name=stage_name,
-                    global_step=global_step,
-                )
-
-        # ── Test 评估（必须显式 --eval-test,避免调参泄漏）──
         test_score = None
-        if test_loader is not None:
-            test_score = evaluate(model, test_loader, device, metric=eval_metric)
-            test_metric_name = f"test_{eval_metric}"
-            stage_log.setdefault(test_metric_name, []).append(test_score)
-            if stage_log["best_val_epoch"] == epoch + 1:
-                stage_log["test_at_best_val"] = test_score
-            if writer is not None:
-                writer.add_scalar(f"{stage_name}/{test_metric_name}", test_score, epoch + 1)
+        if ema is not None and (val_loader is not None or test_loader is not None):
+            ema.apply_to(model)
+        try:
+            if val_loader is not None:
+                val_score = evaluate(model, val_loader, device, metric=eval_metric)
+                val_metric_name = f"val_{eval_metric}"
+                stage_log.setdefault(val_metric_name, []).append(val_score)
+                if writer is not None:
+                    writer.add_scalar(f"{stage_name}/{val_metric_name}", val_score, epoch + 1)
+                if val_score < stage_log["best_val_metric"]:
+                    stage_log["best_val_metric"] = val_score
+                    stage_log["best_val_epoch"] = epoch + 1
+                    if eval_test_final_only and test_loader is not None:
+                        best_val_weights_cpu = {
+                            k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                        }
+                    save_checkpoint(
+                        model,
+                        f"{stage_name}_best_val",
+                        checkpoint_dir,
+                        log=stage_log,
+                        optimizer=optimizer,
+                        scheduler=scheduler,
+                        scaler=scaler,
+                        epoch=epoch + 1,
+                        best_loss=best_loss,
+                        stage_name=stage_name,
+                        global_step=global_step,
+                    )
+
+            # ── Test 评估（必须显式 --eval-test；若启用 --eval-test-final-only 则训练期间完全盲测）──
+            if test_loader is not None and not eval_test_final_only:
+                test_score = evaluate(model, test_loader, device, metric=eval_metric)
+                test_metric_name = f"test_{eval_metric}"
+                stage_log.setdefault(test_metric_name, []).append(test_score)
+                if stage_log["best_val_epoch"] == epoch + 1:
+                    stage_log["test_at_best_val"] = test_score
+                if writer is not None:
+                    writer.add_scalar(f"{stage_name}/{test_metric_name}", test_score, epoch + 1)
+        finally:
+            if ema is not None and (val_loader is not None or test_loader is not None):
+                ema.restore(model)
 
         score_parts = []
         if train_score is not None:
@@ -593,6 +772,27 @@ def train_stage(
     else:
         print(f"\n  ⏹️  {stage_name} reached max_epochs ({max_epochs}).")
         stage_log["reason"] = f"max_epochs ({max_epochs})"
+
+    # 若启用 --eval-test-final-only，训练完全结束后一次性在 best_val 权重上盲测 test
+    if eval_test_final_only and test_loader is not None:
+        if best_val_weights_cpu is not None:
+            saved_cur = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            model.load_state_dict(best_val_weights_cpu, strict=True)
+            final_test = evaluate(model, test_loader, device, metric=eval_metric)
+            model.load_state_dict(saved_cur, strict=True)
+        else:
+            if ema is not None:
+                ema.apply_to(model)
+            try:
+                final_test = evaluate(model, test_loader, device, metric=eval_metric)
+            finally:
+                if ema is not None:
+                    ema.restore(model)
+        stage_log["test_at_best_val"] = final_test
+        print(
+            f"  🏁 Final Blind Test {eval_metric.upper()} "
+            f"(at best_val E{stage_log['best_val_epoch']}): {final_test:.4f}"
+        )
 
     stage_log["best_loss"] = best_loss
     stage_log["stopped_at_epoch"] = epoch + 1
@@ -653,6 +853,9 @@ def main():
     parser.add_argument("--model-size", type=str, default="large",
                         choices=list(MODEL_PRESETS.keys()),
                         help=f"Model size preset ({', '.join(MODEL_PRESETS.keys())})")
+    parser.add_argument("--arch", type=str, default="unified",
+                        choices=list(ARCH_PRESETS.keys()),
+                        help="Architecture preset: unified / spatial_frame / spatial_hybrid / modern / modern_mhc / modern_fast / baseline")
     from data.matbench.configs import (
         register_args as register_matbench_args,
         validate_args as validate_matbench_args,
@@ -700,11 +903,109 @@ def main():
     parser.add_argument("--bias-value-type-pair", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable directional structural bias for query/key value-type pairs")
+    parser.add_argument("--bias-same-string-value", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable schema-agnostic relational JOIN bias for exact string value matches")
+    parser.add_argument("--bias-joined-group", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable universal 2-hop relational foreign-key entity JOIN bias")
     parser.add_argument("--bias-discrete-depths", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Use categorical embeddings for depth-like structural bias levels")
     parser.add_argument("--bias-discrete-depth-bins", type=int, default=None,
                         help="Number of bins for categorical depth-like structural bias levels")
+    parser.add_argument("--per-layer-structural-bias", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Use independent per-layer structural bias projections sharing sinusoidal bases")
+    parser.add_argument("--use-modern-block", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Use ModernDocEncoderLayer (RMSNorm + SwiGLU + native SDPA)")
+    parser.add_argument("--use-qk-norm", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable per-head RMSNorm on Q and K (when --use-modern-block)")
+    parser.add_argument("--use-gated-attn", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable NeurIPS 2025 Gated Attention Position G1 (when --use-modern-block)")
+    parser.add_argument("--use-diff-attn", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable Differential Attention (Microsoft Research ICLR Oral)")
+    parser.add_argument("--use-value-residual", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable ResFormer Layer-0 Value Residual (when --use-modern-block)")
+    parser.add_argument("--use-attn-res", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable Kimi 2026 Attention Residuals over depth (when --use-modern-block)")
+    parser.add_argument("--attn-res-blocks", type=int, default=None,
+                        help="Number of Kimi Block AttnRes blocks (0=Full AttnRes; e.g. 4=Block AttnRes)")
+    parser.add_argument("--attn-res-heads", type=int, default=None,
+                        help="Number of MHAR depth-routing heads (1=scalar; e.g. 4=multi-head)")
+    parser.add_argument("--use-mhc", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable DeepSeek Manifold-Constrained Hyper-Connections (mHC)")
+    parser.add_argument("--mhc-streams", type=int, default=None,
+                        help="Number of parallel residual streams for mHC (default 4)")
+    parser.add_argument("--mhc-sinkhorn-iters", type=int, default=None,
+                        help="Number of Sinkhorn-Knopp iterations for mHC doubly-stochastic projection")
+    parser.add_argument("--use-spatial", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable Universal E(3)-Invariant Spatial Geometry Module (2-body radial + 3-body angular + GeoMP)")
+    parser.add_argument("--use-spatial-pure-attn", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Use 100%% Pure-Transformer factorized spatial pair-value injection (no sidecar GNN)")
+    parser.add_argument("--use-spatial-entity-norm", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable conditional entity-normalized Pair-Value injection (prevents global softmax dilution)")
+    parser.add_argument("--use-spatial-dynamic-edge", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable layer-wise dynamic entity-edge co-evolution (updates N x N edge states every 2 layers)")
+    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame"],
+                        help="Spatial geometry attention mode: pair (40-dim pairwise) or frame (zero-histogram multi-image periodic potential + dynamic directional moments)")
+    parser.add_argument("--spatial-k-neighbors", type=int, default=None,
+                        help="Number of nearest spatial/periodic neighbors K in spatial-mode=frame (default 24)")
+    parser.add_argument("--spatial-d-edge", type=int, default=None,
+                        help="Edge embedding channels for SpatialGeometryEncoder (default 64)")
+    parser.add_argument("--spatial-d-geo", type=int, default=None,
+                        help="Geometric message passing hidden dim (default 128)")
+    parser.add_argument("--multi-mask-k", type=int, default=None,
+                        help="Full-depth mutually-masked Multi-Query [MASK]_K implicit ensemble count (1=off)")
+    parser.add_argument("--use-pairformer", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable lightweight AlphaFold3-style Document Pairformer (outer-product + triangle mult)")
+    parser.add_argument("--pair-dim", type=int, default=None,
+                        help="Pair representation channels when --use-pairformer")
+    parser.add_argument("--drop-path-rate", type=float, default=None,
+                        help="Override ModelConfig.drop_path_rate (Stochastic Depth)")
+    parser.add_argument("--leaf-drop-prob", type=float, default=None,
+                        help="Override ModelConfig.leaf_drop_prob (Stochastic Input Leaf Dropout)")
+    parser.add_argument("--n-registers", type=int, default=None,
+                        help="Number of global learnable register scratchpad tokens (Darcet et al. ICLR 2024)")
+    parser.add_argument("--use-plr-numeric", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable PLR-Octave nonlinear numeric encoding")
+    parser.add_argument("--use-mlp-text-proj", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable 2-layer MLP text projection on FrozenLM embeddings")
+    parser.add_argument("--use-balanced-emb-norm", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Balance initial RMS scales across FrozenLM, path, mantissa, and exponent embeddings")
+    parser.add_argument("--decode-head-type", type=str, default=None,
+                        choices=["linear", "mlp", "tabm"],
+                        help="Numeric decode head architecture")
+    parser.add_argument("--tabm-k", type=int, default=None,
+                        help="Number of parallel implicit ensemble heads for decode-head-type=tabm")
+    parser.add_argument("--hl-gauss-weight", type=float, default=None,
+                        help="Weight of auxiliary HL-Gauss distributional loss (0 disables)")
+    parser.add_argument("--hl-gauss-bins", type=int, default=None,
+                        help="Number of bins for auxiliary HL-Gauss distributional loss")
+    parser.add_argument("--hl-gauss-anneal-frac", type=float, default=None,
+                        help="Cosine-anneal HL-Gauss weight to 0 over first frac of epochs (0 disables)")
+    parser.add_argument("--optimizer", type=str, default=None,
+                        choices=["adamw", "muon"],
+                        help="Optimizer choice: adamw or hybrid muon")
+    parser.add_argument("--muon-lr", type=float, default=None,
+                        help="Muon LR for 2D Transformer matrices when --optimizer muon")
+    parser.add_argument("--ema-decay", type=float, default=None,
+                        help="Single-decay ModelEMA evaluated on internal val (0 disables)")
     parser.add_argument("--max-cpu-workers", type=int, default=None,
                         help="Override TrainConfig.max_cpu_workers")
     parser.add_argument("--loss-exponent-min", type=int, default=None,
@@ -751,6 +1052,10 @@ def main():
                         help="Print one diagnostic sample every N epochs (0 disables sample prints)")
     parser.add_argument("--eval-train-every", type=int, default=1,
                         help="Evaluate train split every N epochs (0 disables train MAE)")
+    parser.add_argument("--eval-test-final-only", action="store_true", default=False,
+                        help="Keep test split 100%% blind during training; evaluate test ONCE at best_val epoch")
+    parser.add_argument("--bucket-batching", action="store_true", default=False,
+                        help="Group similar-length documents per batch to eliminate padding waste")
     args = parser.parse_args()
     validate_matbench_args(args, parser)
     global _SKIP_PTH_SAVE
@@ -759,7 +1064,7 @@ def main():
     seed = args.seed if args.seed is not None else SEED
     set_seed(seed)
 
-    model_config, train_config = get_configs(args.model_size)
+    model_config, train_config = get_configs(args.model_size, arch=args.arch)
     if args.batch_size is not None:
         train_config.batch_size = args.batch_size
     if args.lr is not None:
@@ -784,10 +1089,88 @@ def main():
         model_config.bias_same_path_template = args.bias_same_path_template
     if args.bias_value_type_pair is not None:
         model_config.bias_value_type_pair = args.bias_value_type_pair
+    if args.bias_same_string_value is not None:
+        model_config.bias_same_string_value = args.bias_same_string_value
+    if args.bias_joined_group is not None:
+        model_config.bias_joined_group = args.bias_joined_group
     if args.bias_discrete_depths is not None:
         model_config.bias_discrete_depths = args.bias_discrete_depths
     if args.bias_discrete_depth_bins is not None:
         model_config.bias_discrete_depth_bins = args.bias_discrete_depth_bins
+    if args.per_layer_structural_bias is not None:
+        model_config.per_layer_structural_bias = args.per_layer_structural_bias
+    if args.use_modern_block is not None:
+        model_config.use_modern_block = args.use_modern_block
+    if args.use_qk_norm is not None:
+        model_config.use_qk_norm = args.use_qk_norm
+    if args.use_gated_attn is not None:
+        model_config.use_gated_attn = args.use_gated_attn
+    if args.use_diff_attn is not None:
+        model_config.use_diff_attn = args.use_diff_attn
+    if args.use_value_residual is not None:
+        model_config.use_value_residual = args.use_value_residual
+    if args.use_attn_res is not None:
+        model_config.use_attn_res = args.use_attn_res
+    if args.attn_res_blocks is not None:
+        model_config.attn_res_blocks = args.attn_res_blocks
+    if args.attn_res_heads is not None:
+        model_config.attn_res_heads = args.attn_res_heads
+    if args.use_mhc is not None:
+        model_config.use_mhc = args.use_mhc
+    if args.mhc_streams is not None:
+        model_config.mhc_streams = args.mhc_streams
+    if args.mhc_sinkhorn_iters is not None:
+        model_config.mhc_sinkhorn_iters = args.mhc_sinkhorn_iters
+    if args.use_spatial is not None:
+        model_config.use_spatial = args.use_spatial
+    if args.use_spatial_pure_attn is not None:
+        model_config.use_spatial_pure_attn = args.use_spatial_pure_attn
+    if args.use_spatial_entity_norm is not None:
+        model_config.use_spatial_entity_norm = args.use_spatial_entity_norm
+    if args.use_spatial_dynamic_edge is not None:
+        model_config.use_spatial_dynamic_edge = args.use_spatial_dynamic_edge
+    if args.spatial_mode is not None:
+        model_config.spatial_mode = args.spatial_mode
+    if args.spatial_k_neighbors is not None:
+        model_config.spatial_k_neighbors = args.spatial_k_neighbors
+    if args.spatial_d_edge is not None:
+        model_config.spatial_d_edge = args.spatial_d_edge
+    if args.spatial_d_geo is not None:
+        model_config.spatial_d_geo = args.spatial_d_geo
+    if args.multi_mask_k is not None:
+        model_config.multi_mask_k = args.multi_mask_k
+    if args.use_pairformer is not None:
+        model_config.use_pairformer = args.use_pairformer
+    if args.pair_dim is not None:
+        model_config.pair_dim = args.pair_dim
+    if args.drop_path_rate is not None:
+        model_config.drop_path_rate = args.drop_path_rate
+    if args.leaf_drop_prob is not None:
+        model_config.leaf_drop_prob = args.leaf_drop_prob
+    if args.n_registers is not None:
+        model_config.n_registers = args.n_registers
+    if args.use_plr_numeric is not None:
+        model_config.use_plr_numeric = args.use_plr_numeric
+    if args.use_mlp_text_proj is not None:
+        model_config.use_mlp_text_proj = args.use_mlp_text_proj
+    if args.use_balanced_emb_norm is not None:
+        model_config.use_balanced_emb_norm = args.use_balanced_emb_norm
+    if args.decode_head_type is not None:
+        model_config.decode_head_type = args.decode_head_type
+    if args.tabm_k is not None:
+        model_config.tabm_k = args.tabm_k
+    if args.hl_gauss_weight is not None:
+        model_config.hl_gauss_weight = args.hl_gauss_weight
+    if args.hl_gauss_bins is not None:
+        model_config.hl_gauss_bins = args.hl_gauss_bins
+    if args.hl_gauss_anneal_frac is not None:
+        model_config.hl_gauss_anneal_frac = args.hl_gauss_anneal_frac
+    if args.optimizer is not None:
+        train_config.optimizer = args.optimizer
+    if args.muon_lr is not None:
+        train_config.muon_lr = args.muon_lr
+    if args.ema_decay is not None:
+        train_config.ema_decay = args.ema_decay
     if args.max_cpu_workers is not None:
         train_config.max_cpu_workers = args.max_cpu_workers
     if args.loss_exponent_min is not None:
@@ -812,7 +1195,7 @@ def main():
         model_config.zero_threshold = args.zero_threshold
     if args.zero_neg_weight is not None:
         model_config.zero_neg_weight = args.zero_neg_weight
-    print(f"  📐 Model preset: {args.model_size}")
+    print(f"  📐 Model preset: {args.model_size} | arch: {args.arch}")
 
     is_matbench = args.dataset.startswith("matbench_")
 
@@ -1070,6 +1453,11 @@ def main():
             print(f"  📏 Train-IQR target scaler (train-only, N={n_fit}): "
                   f"median={med:.6f}, iqr={iqr:.6f}")
             run_metadata["target_scaler"] = {"median": med, "iqr": iqr, "n_train": n_fit}
+            if model_config.hl_gauss_weight > 0.0:
+                u_min, u_max = fit_train_hl_gauss_bounds(dataset, med, iqr)
+                model.set_hl_gauss_bounds(u_min, u_max)
+                print(f"  📊 Train-only HL-Gauss asinh(z) bounds: [{u_min:.4f}, {u_max:.4f}] ({model_config.hl_gauss_bins} bins)")
+                run_metadata["hl_gauss_bounds"] = {"u_min": u_min, "u_max": u_max}
             with open(metadata_path, "w") as f:
                 json.dump(run_metadata, f, indent=2, sort_keys=True)
 
@@ -1090,6 +1478,8 @@ def main():
             val_dataset=val_ds,
             test_dataset=test_ds,
             eval_test=args.eval_test if is_matbench else True,
+            eval_test_final_only=args.eval_test_final_only,
+            bucket_batching=args.bucket_batching,
             eval_metric=eval_metric,
             checkpoint_interval=args.checkpoint_interval,
             log_every=args.log_every,

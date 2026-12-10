@@ -9,9 +9,12 @@ class FourierFeatureEncoder(nn.Module):
     将一维标量展开为高频正余弦特征，然后再投影回 d_model。
     
     在双倍程平滑 Mantissa-Exponent 架构中，此编码器处理归一化连续尾数 m ∈ (-1, 1)。
+    可选 PLR (Piecewise/Periodic Linear Representation, Gorishniy et al. NeurIPS):
+      将 [sin, cos, m] 经过带残差跳连的 2 层 SiLU 非线性变换，支持局部化凸峰与精确单调线性。
     """
-    def __init__(self, n_feats: int, d_model: int, learnable: bool = True):
+    def __init__(self, n_feats: int, d_model: int, learnable: bool = True, use_plr: bool = False):
         super().__init__()
+        self.use_plr = use_plr
         if learnable:
             # 对数均匀分布初始化频率，为 m ∈ [-1, 1] 优化
             # [0.1, 100]: 最低频率捕捉宏观趋势，最高频率区分 0.50 和 0.51 的微小差异
@@ -21,23 +24,38 @@ class FourierFeatureEncoder(nn.Module):
             freqs = 10.0 ** torch.linspace(-1, 2, n_feats)
             self.register_buffer('freqs', freqs)
             
-        self.proj = nn.Linear(2 * n_feats, d_model)
+        in_dim = (2 * n_feats + 1) if use_plr else (2 * n_feats)
+        self.proj = nn.Linear(in_dim, d_model)
 
         # ── 有效学习率归一化 ──
         # fourier 特征 ‖b‖² = n_feats（每个频率 sin²+cos²=1）。固定基底 + 线性投影下，
         # 输出空间有效 lr ∝ ‖b‖²+1，使尾数相对最小参数化(Embedding)被隐式放大 ~(n_feats+1)×。
         # 把基底缩放到 ‖b‖²=1，使其有效 lr 与指数 Embedding 同量级，消除该隐藏自由度。
-        self.feat_scale = n_feats ** -0.5
+        self.feat_scale = (n_feats + (1.0 if use_plr else 0.0)) ** -0.5
         # 同步把 proj 权重 init 放大 1/feat_scale，使初始输出幅值不变 → 只改学习动力学，不改 init 分布。
         with torch.no_grad():
             self.proj.weight.mul_(1.0 / self.feat_scale)
 
+        if use_plr:
+            self.plr_out = nn.Linear(d_model, d_model)
+            nn.init.zeros_(self.plr_out.weight)
+            nn.init.zeros_(self.plr_out.bias)
+        else:
+            self.plr_out = None
+
     def forward(self, x: Tensor) -> Tensor:
         # x shape: (N,) -> (N, 1)
-        angles = x.unsqueeze(-1) * self.freqs  # (N, 1) * (n_feats) -> (N, n_feats)
-        fourier = torch.cat([angles.sin(), angles.cos()], dim=-1) # (N, 2*n_feats)
+        x_col = x.unsqueeze(-1)
+        angles = x_col * self.freqs  # (N, 1) * (n_feats) -> (N, n_feats)
+        if self.use_plr:
+            fourier = torch.cat([angles.sin(), angles.cos(), x_col], dim=-1)
+        else:
+            fourier = torch.cat([angles.sin(), angles.cos()], dim=-1) # (N, 2*n_feats)
         fourier = fourier * self.feat_scale  # 归一化到 ‖b‖²=1（见 __init__）
-        return self.proj(fourier) # (N, d_model)
+        h = self.proj(fourier) # (N, d_model)
+        if self.plr_out is not None:
+            return h + self.plr_out(torch.nn.functional.silu(h))
+        return h
 
 
 class ValueEncoder(nn.Module):
@@ -54,21 +72,34 @@ class ValueEncoder(nn.Module):
     """
     def __init__(self, d_model: int, frozen_lm_dim: int, n_fourier_feats: int, fourier_learnable: bool,
                  exponent_min: int = -50, exponent_max: int = 49,
-                 numeric_path_film: bool = False):
+                 numeric_path_film: bool = False,
+                 use_plr_numeric: bool = False,
+                 use_mlp_text_proj: bool = False,
+                 balanced_norm: bool = False):
         super().__init__()
         self.numeric_path_film = numeric_path_film
+        self.balanced_norm = balanced_norm
+        self.text_rms_scale = (frozen_lm_dim ** 0.5) if balanced_norm else 1.0
         
         # ── 数值型编码：平滑双倍程尾数 + 正交指数嵌入 ──
         self.mantissa_encoder = FourierFeatureEncoder(
             n_feats=n_fourier_feats, 
             d_model=d_model, 
-            learnable=fourier_learnable
+            learnable=fourier_learnable,
+            use_plr=use_plr_numeric,
         )
         # 指数嵌入表：从 exponent_min/max 派生 bins 数和 offset
         n_exponent_bins = exponent_max - exponent_min + 1
         if n_exponent_bins < 2:
             raise ValueError(f"ValueEncoder requires at least 2 exponent bins, got {n_exponent_bins}")
         self.exponent_embed = nn.Embedding(n_exponent_bins, d_model)
+        if balanced_norm:
+            # 将尾数、指数、文本投影统一到相近 RMS 尺度，避免 exponent_embed 20× 淹没尾数与文本
+            self.m_norm = nn.LayerNorm(d_model)
+            self.e_norm = nn.LayerNorm(d_model)
+        else:
+            self.m_norm = None
+            self.e_norm = None
         self.n_exponent_bins = n_exponent_bins
         self.exponent_offset = -exponent_min  # E=0 映射到 index -exponent_min
         if numeric_path_film:
@@ -78,8 +109,16 @@ class ValueEncoder(nn.Module):
         else:
             self.numeric_path_film_proj = None
         
-        # 文本型编码：先用 FrozenLM 得到特征，这里再做线性投影
-        self.text_proj = nn.Linear(frozen_lm_dim, d_model)
+        # 文本型编码：先用 FrozenLM 得到特征，这里再做线性或 2 层非线性投影
+        if use_mlp_text_proj:
+            self.text_proj = nn.Sequential(
+                nn.Linear(frozen_lm_dim, d_model),
+                nn.LayerNorm(d_model),
+                nn.SiLU(),
+                nn.Linear(d_model, d_model),
+            )
+        else:
+            self.text_proj = nn.Linear(frozen_lm_dim, d_model)
         
         # 布尔型编码：简单的 0/1 标量投影
         self.bool_proj = nn.Linear(1, d_model)
@@ -150,6 +189,9 @@ class ValueEncoder(nn.Module):
 
             m_emb = w0 * self.mantissa_encoder(m0) + w1 * self.mantissa_encoder(m1)
             e_emb = c0 * self.exponent_embed(idx0) + s1 * self.exponent_embed(idx1)
+            if self.m_norm is not None:
+                m_emb = self.m_norm(m_emb)
+                e_emb = self.e_norm(e_emb)
             num_emb = m_emb + e_emb
 
             if self.numeric_path_film:
@@ -166,7 +208,8 @@ class ValueEncoder(nn.Module):
             if lm_embeddings.shape[0] != len(str_indices):
                 raise ValueError(f"lm_embeddings 数量 ({lm_embeddings.shape[0]}) 与字符串节点数量 ({len(str_indices)}) 不符")
             # 注意：lm_embeddings 是已经在 GPU 上的张量
-            out[str_indices] = self.text_proj(lm_embeddings)
+            str_in = lm_embeddings * self.text_rms_scale if self.balanced_norm else lm_embeddings
+            out[str_indices] = self.text_proj(str_in)
             
         if bool_indices:
             bool_tensor = torch.tensor(bool_vals, dtype=torch.float32, device=device).unsqueeze(1) # (N_bool, 1)

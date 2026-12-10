@@ -25,7 +25,8 @@ _VALUE_TYPE_TO_ID = {
 def compute_structural_bias_indices(path_ids: torch.Tensor,
                                     is_group: torch.Tensor,
                                     valid_path_lens: torch.Tensor,
-                                    value_type_ids: torch.Tensor | None = None) -> Dict[str, torch.Tensor]:
+                                    value_type_ids: torch.Tensor | None = None,
+                                    string_value_ids: torch.Tensor | None = None) -> Dict[str, torch.Tensor]:
     """
     计算结构关系信号，衡量两个叶子在 JSON 树中的拓扑关系。
 
@@ -37,6 +38,7 @@ def compute_structural_bias_indices(path_ids: torch.Tensor,
       - shared_group_depth: 共享的数组 instance 祖先数量
       - same_path_template: 忽略数组实例 ID 后是否为同一 JSON 路径模板
       - value_type_pair: query/key leaf 的值类型有向二元关系
+      - same_string_value: 两个不同 string 叶子具有完全相同字符串值（通用关系外键 JOIN 信号）
 
     Args:
         path_ids:        (B, T, D) 每个叶子的路径 ID 序列
@@ -44,6 +46,7 @@ def compute_structural_bias_indices(path_ids: torch.Tensor,
         valid_path_lens: (B, T)    每个叶子路径的有效长度
         value_type_ids:  (B, T)    每个叶子的值类型 ID:
                                    number=0, string=1, boolean=2, mask=3
+        string_value_ids:(B, T)    字符串叶子的整数 ID（>0 表示 string，0 表示非 string）
 
     Returns:
         Dict[str, Tensor]，每个 value 为 (B, T, T) int8:
@@ -54,6 +57,7 @@ def compute_structural_bias_indices(path_ids: torch.Tensor,
           "shared_group_depth": 共同数组 instance 祖先数量
           "same_path_template": 同路径模板 leaf（布尔→0/1）
           "value_type_pair": query_type * 4 + key_type，表示有向 token 类型关系
+          "same_string_value": 两个不同 string 叶子值相等（布尔→0/1）
     """
     B, T, D = path_ids.shape
 
@@ -151,6 +155,27 @@ def compute_structural_bias_indices(path_ids: torch.Tensor,
         type_j = value_type_ids.unsqueeze(1)
         value_type_pair = (type_i * 4 + type_j).to(torch.int8)
 
+    # ── Bias 8: same_string_value ──
+    # 通用关系型 JSON 外键 JOIN 信号：两个不同 string 叶子值完全相同时为 1（对角线为 0）。
+    if string_value_ids is None:
+        same_string_value = torch.zeros(B, T, T, dtype=torch.int8, device=path_ids.device)
+    else:
+        sv_i = string_value_ids.unsqueeze(2)
+        sv_j = string_value_ids.unsqueeze(1)
+        not_diag = ~torch.eye(T, dtype=torch.bool, device=path_ids.device).unsqueeze(0)
+        same_string_value = ((sv_i > 0) & (sv_i == sv_j) & not_diag).to(torch.int8)
+
+    # ── Bias 9: joined_group ──
+    # 通用 2-Hop 外键实体 JOIN：两个分属不同数组实体的叶子 (i, j)，若各自所属数组实体内部
+    # 存在至少一对相同字符串值叶子 (u, v)，则 joined_group(i, j) = 1。
+    # 100% schema-agnostic：在关系型 JSON 中恢复表间外键连接，在晶体/分子 JSON 中自动恢复
+    # 原子↔键、原子↔Wyckoff 位点及共顶点键↔键（线图）1 跳直连。
+    same_ent = (shared_group_depth > 0).to(torch.float32)
+    sv_cross = (same_string_value > 0).to(torch.float32) * (1.0 - same_ent)
+    joined_group = (
+        (torch.bmm(torch.bmm(same_ent, sv_cross), same_ent) > 0.5) & (same_ent < 0.5)
+    ).to(torch.int8)
+
     return {
         "is_group_fork": is_group_fork,
         "first_diff": first_diff,
@@ -159,6 +184,8 @@ def compute_structural_bias_indices(path_ids: torch.Tensor,
         "shared_group_depth": shared_group_depth,
         "same_path_template": same_path_template,
         "value_type_pair": value_type_pair,
+        "same_string_value": same_string_value,
+        "joined_group": joined_group,
     }
 
 
@@ -185,6 +212,8 @@ def compute_single_structural_bias(leaves: List[LeafNode]) -> Dict[str, torch.Te
             "shared_group_depth": torch.zeros(0, 0, dtype=torch.int8),
             "same_path_template": torch.zeros(0, 0, dtype=torch.int8),
             "value_type_pair": torch.zeros(0, 0, dtype=torch.int8),
+            "same_string_value": torch.zeros(0, 0, dtype=torch.int8),
+            "joined_group": torch.zeros(0, 0, dtype=torch.int8),
         }
 
     max_path_len = max(len(l.path_ids) for l in leaves)
@@ -197,22 +226,35 @@ def compute_single_structural_bias(leaves: List[LeafNode]) -> Dict[str, torch.Te
             "shared_group_depth": torch.zeros(T, T, dtype=torch.int8),
             "same_path_template": torch.zeros(T, T, dtype=torch.int8),
             "value_type_pair": torch.zeros(T, T, dtype=torch.int8),
+            "same_string_value": torch.zeros(T, T, dtype=torch.int8),
+            "joined_group": torch.zeros(T, T, dtype=torch.int8),
         }
 
     path_ids = torch.zeros(1, T, max_path_len, dtype=torch.long)
     is_group = torch.zeros(1, T, max_path_len, dtype=torch.long)
     valid_lens = torch.zeros(1, T, dtype=torch.long)
     value_type_ids = torch.zeros(1, T, dtype=torch.long)
+    string_value_ids = torch.zeros(1, T, dtype=torch.long)
+    str_to_local_id: Dict[str, int] = {}
 
     for i, leaf in enumerate(leaves):
         L = len(leaf.path_ids)
         valid_lens[0, i] = L
         value_type_ids[0, i] = _VALUE_TYPE_TO_ID.get(leaf.value_type, 0)
+        if leaf.value_type == "string":
+            sval = str(leaf.value)
+            sid = str_to_local_id.get(sval)
+            if sid is None:
+                sid = len(str_to_local_id) + 1
+                str_to_local_id[sval] = sid
+            string_value_ids[0, i] = sid
         if L > 0:
             path_ids[0, i, :L] = torch.tensor(leaf.path_ids, dtype=torch.long)
             is_group[0, i, :L] = torch.tensor(leaf.path_types, dtype=torch.long)
 
-    result = compute_structural_bias_indices(path_ids, is_group, valid_lens, value_type_ids)
+    result = compute_structural_bias_indices(
+        path_ids, is_group, valid_lens, value_type_ids, string_value_ids
+    )
     return {k: v[0] for k, v in result.items()}
 
 
@@ -259,14 +301,68 @@ def collate_fn(batch, max_tokens: int = 512):
         padding_mask[b, :len(truncated_leaves)] = False
         bias_list.append(structural_bias)
 
-    # ── 组装 structural bias 矩阵：每个信号独立 pad + stack ──
+    # ── 组装 structural bias 矩阵：每个信号保持 int8 紧凑存储 (减少 8× CPU 复制与 H2D PCIe 传输) ──
     signal_names = list(bias_list[0].keys())
     structural_bias_indices = {}
+    _SPATIAL_KEYS = {
+        "spatial_pair_feats", "leaf_entity_id", "spatial_entity_valid",
+        "spatial_nbr_idx", "spatial_nbr_vec", "spatial_nbr_mask",
+    }
+    has_spatial_pair = ("spatial_pair_feats" in signal_names) and ("leaf_entity_id" in signal_names)
+    has_spatial_knn = (
+        ("spatial_nbr_idx" in signal_names)
+        and ("spatial_nbr_vec" in signal_names)
+        and ("spatial_nbr_mask" in signal_names)
+        and ("leaf_entity_id" in signal_names)
+    )
+
     for name in signal_names:
-        stacked = torch.zeros(B, max_len, max_len, dtype=torch.long)
+        if name in _SPATIAL_KEYS:
+            continue
+        src_dtype = bias_list[0][name].dtype
+        stacked = torch.zeros(B, max_len, max_len, dtype=src_dtype)
         for b, sb in enumerate(bias_list):
             t = min(sb[name].size(0), max_len)
-            stacked[b, :t, :t] = sb[name][:t, :t].long()
+            stacked[b, :t, :t] = sb[name][:t, :t]
         structural_bias_indices[name] = stacked
+
+    if has_spatial_pair or has_spatial_knn:
+        ent_ids = torch.full((B, max_len), -1, dtype=torch.int16)
+        for b, sb in enumerate(bias_list):
+            le = sb["leaf_entity_id"]
+            t = min(le.size(0), max_len)
+            ent_ids[b, :t] = le[:t]
+        structural_bias_indices["leaf_entity_id"] = ent_ids
+
+    if has_spatial_pair:
+        max_n = max((sb["spatial_pair_feats"].size(0) for sb in bias_list), default=0)
+        c_geo = bias_list[0]["spatial_pair_feats"].size(-1)
+        sp_dtype = bias_list[0]["spatial_pair_feats"].dtype
+        sp_feats = torch.zeros(B, max_n, max_n, c_geo, dtype=sp_dtype)
+        sp_valid = torch.zeros(B, max_n, dtype=torch.bool)
+        for b, sb in enumerate(bias_list):
+            n = sb["spatial_pair_feats"].size(0)
+            if n > 0:
+                sp_feats[b, :n, :n] = sb["spatial_pair_feats"]
+                sp_valid[b, :n] = True
+        structural_bias_indices["spatial_pair_feats"] = sp_feats
+        structural_bias_indices["spatial_entity_valid"] = sp_valid
+
+    if has_spatial_knn:
+        max_n = max((sb["spatial_nbr_idx"].size(0) for sb in bias_list), default=0)
+        k_nbr = bias_list[0]["spatial_nbr_idx"].size(1)
+        vec_dtype = bias_list[0]["spatial_nbr_vec"].dtype
+        nbr_idx = torch.zeros(B, max_n, k_nbr, dtype=torch.int16)
+        nbr_vec = torch.zeros(B, max_n, k_nbr, 3, dtype=vec_dtype)
+        nbr_mask = torch.zeros(B, max_n, k_nbr, dtype=torch.bool)
+        for b, sb in enumerate(bias_list):
+            n = sb["spatial_nbr_idx"].size(0)
+            if n > 0:
+                nbr_idx[b, :n] = sb["spatial_nbr_idx"]
+                nbr_vec[b, :n] = sb["spatial_nbr_vec"]
+                nbr_mask[b, :n] = sb["spatial_nbr_mask"]
+        structural_bias_indices["spatial_nbr_idx"] = nbr_idx
+        structural_bias_indices["spatial_nbr_vec"] = nbr_vec
+        structural_bias_indices["spatial_nbr_mask"] = nbr_mask
 
     return batched_leaves, batched_masks, padding_mask, structural_bias_indices

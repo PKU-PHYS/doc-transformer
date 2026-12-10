@@ -72,11 +72,20 @@ class MatbenchDataset(Dataset):
             self._all_leaves = []
             self._target_indices = []
             self._n_truncated = 0
+            self._raw_spatial_feats = []
+            self._raw_spatial_knn = []
 
             for i, doc in enumerate(docs):
+                sp_feats = doc.get("_spatial_pair_feats") if isinstance(doc, dict) else None
+                sp_knn = doc.get("_spatial_knn") if isinstance(doc, dict) else None
+                if isinstance(doc, dict) and any(k.startswith("_spatial") for k in doc):
+                    parse_doc = {k: v for k, v in doc.items() if not k.startswith("_spatial")}
+                else:
+                    parse_doc = doc
+
                 parser = JSONParser()
                 leaves = parser.parse(
-                    doc, ["crystal"], [0], [JSONParser._key_hash("crystal")], []
+                    parse_doc, ["crystal"], [0], [JSONParser._key_hash("crystal")], []
                 )
 
                 # 截断前先定位 target leaf(structure_to_json 把 target 放在最后一个 key,
@@ -116,14 +125,18 @@ class MatbenchDataset(Dataset):
 
                 self._all_leaves.append(leaves)
                 self._target_indices.append(target_idx)
+                self._raw_spatial_feats.append(sp_feats)
+                self._raw_spatial_knn.append(sp_knn)
 
                 if (i + 1) % 10000 == 0:
                     print(f"      ... {i+1}/{len(docs)} parsed")
 
             print(f"    ✅ Pre-parsed {len(self._all_leaves)} documents")
 
-            # ── 预计算 structural_bias ──
+            # ── 预计算 structural_bias (+ 可选 3D 空间成对几何张量与叶子实体映射) ──
             self._precompute_structural_bias()
+            self._raw_spatial_feats = None
+            self._raw_spatial_knn = None
 
             # ── 保存缓存 ──
             if cache_path:
@@ -148,9 +161,56 @@ class MatbenchDataset(Dataset):
         """预计算所有样本的 structural_bias 字典，各信号存为 int8 节省内存。"""
         n = len(self._all_leaves)
         print(f"    ⏳ Precomputing structural bias for {n} samples...")
+        raw_sp = getattr(self, "_raw_spatial_feats", None)
+        raw_knn = getattr(self, "_raw_spatial_knn", None)
+        has_any_pair = raw_sp is not None and any(x is not None for x in raw_sp)
+        has_any_knn = raw_knn is not None and any(x is not None for x in raw_knn)
+        has_any_spatial = has_any_pair or has_any_knn
+        from model.spatial import SPATIAL_FEAT_DIM
+
+        k_nbr_default = 24
+        if has_any_knn:
+            for x in raw_knn:
+                if x is not None and x[0].size(0) > 0:
+                    k_nbr_default = int(x[0].size(1))
+                    break
+
         self._all_structural_bias = []
         for i, leaves in enumerate(self._all_leaves):
             sb = compute_single_structural_bias(leaves)
+            if has_any_spatial:
+                sp_feats = raw_sp[i] if (raw_sp is not None and i < len(raw_sp)) else None
+                sp_knn = raw_knn[i] if (raw_knn is not None and i < len(raw_knn)) else None
+                n_ent = 0
+                if sp_knn is not None and sp_knn[0].size(0) > 0:
+                    n_ent = int(sp_knn[0].size(0))
+                elif sp_feats is not None and sp_feats.size(0) > 0:
+                    n_ent = int(sp_feats.size(0))
+                leaf_ent = torch.full((len(leaves),), -1, dtype=torch.int16)
+                if n_ent > 0:
+                    gid_to_eidx: Dict[int, int] = {}
+                    for li, lf in enumerate(leaves):
+                        if len(lf.path) >= 3 and lf.path[1] == "spatial_sites" and lf.path_types[2] == 1:
+                            gid = int(lf.path_ids[2])
+                            eidx = gid_to_eidx.get(gid)
+                            if eidx is None:
+                                eidx = len(gid_to_eidx)
+                                gid_to_eidx[gid] = eidx
+                            if eidx < n_ent:
+                                leaf_ent[li] = eidx
+                if has_any_pair:
+                    if sp_feats is not None and sp_feats.size(0) > 0:
+                        sb["spatial_pair_feats"] = sp_feats
+                    else:
+                        sb["spatial_pair_feats"] = torch.zeros((0, 0, SPATIAL_FEAT_DIM), dtype=torch.float16)
+                if has_any_knn:
+                    if sp_knn is not None and sp_knn[0].size(0) > 0:
+                        sb["spatial_nbr_idx"], sb["spatial_nbr_vec"], sb["spatial_nbr_mask"] = sp_knn
+                    else:
+                        sb["spatial_nbr_idx"] = torch.zeros((0, k_nbr_default), dtype=torch.int16)
+                        sb["spatial_nbr_vec"] = torch.zeros((0, k_nbr_default, 3), dtype=torch.float16)
+                        sb["spatial_nbr_mask"] = torch.zeros((0, k_nbr_default), dtype=torch.bool)
+                sb["leaf_entity_id"] = leaf_ent
             self._all_structural_bias.append(sb)
             if (i + 1) % 10000 == 0:
                 print(f"      ... {i+1}/{n}")
@@ -162,12 +222,13 @@ class MatbenchDataset(Dataset):
         print(f"    ✅ Structural bias precomputed ({total_bytes / 1024 / 1024:.1f} MB in memory)")
 
     def _structural_bias_cache_missing_signals(self) -> bool:
-        """旧缓存可能只有早期三路 bias；缺信号时用已缓存 leaves 重新生成。"""
+        """旧缓存可能只有早期三路 bias；缺核心信号时用已缓存 leaves 重新生成。"""
         if not self._all_structural_bias:
             return True
-        expected = set(compute_single_structural_bias([]).keys())
+        # joined_group 可在 GPU 端动态派生，故无需强制重建已存在的旧缓存
+        expected = set(compute_single_structural_bias([]).keys()) - {"joined_group"}
         sample = self._all_structural_bias[: min(128, len(self._all_structural_bias))]
-        return any(set(sb.keys()) != expected for sb in sample)
+        return any(not expected.issubset(set(sb.keys())) for sb in sample)
 
     def _save_cache(self, cache_path):
         """保存解析结果和 fork_bias 到磁盘缓存。"""

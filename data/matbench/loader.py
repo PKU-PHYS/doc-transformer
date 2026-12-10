@@ -94,7 +94,9 @@ def structure_to_json(structure, target_val: Optional[float] = None,
                       add_mean_bonds: bool = False,
                       add_comp_angles: bool = False,
                       add_bond_stats: bool = False,
-                      add_rich_element_props: bool = False) -> dict:
+                      add_rich_element_props: bool = False,
+                      add_wyckoff_sites: bool = False,
+                      add_spatial_sites: bool = False) -> dict:
     """
     将 pymatgen Structure 转为精简嵌套 JSON。
 
@@ -165,7 +167,7 @@ def structure_to_json(structure, target_val: Optional[float] = None,
         fixed_overhead += n_unique * tokens_per_elem
     if add_mean_bonds:
         n_pairs = n_unique * (n_unique + 1) // 2
-        fixed_overhead += n_pairs * (6 if add_bond_stats else 3)
+        fixed_overhead += n_pairs * (7 if add_bond_stats else 3)
 
     # Bonds 保底：先预留 bonds 预算
     bonds_budget = max_bonds * tokens_per_bond if add_bonds else 0
@@ -182,11 +184,11 @@ def structure_to_json(structure, target_val: Optional[float] = None,
 
     # ── Step 2: 构建 sites 数据 ──
     angle_info = None
-    if (add_angles or add_comp_angles) and len(structure) > 1:
+    if (add_angles or add_comp_angles or add_wyckoff_sites) and len(structure) > 1:
         angle_info = _compute_angle_info(structure)
 
     ewald_energies = None
-    if add_ewald or add_comp_ewald:
+    if add_ewald or add_comp_ewald or add_wyckoff_sites:
         ewald_energies = _compute_ewald_site_energies(structure)
 
     sites_data = []
@@ -245,9 +247,9 @@ def structure_to_json(structure, target_val: Optional[float] = None,
         doc["vol_per_atom"] = round(float(structure.volume / len(structure)), 4)
 
     # 全局最近邻距离统计（轨道重叠的直接代理量，与 band gap 相关 r=-0.46）
-    # 提前计算 nn_dists，供 add_nn_stats 和 add_comp_nn 共用
+    # 提前计算 nn_dists，供 add_nn_stats、add_comp_nn 和 add_wyckoff_sites 共用
     nn_dists = None
-    if (add_nn_stats or add_comp_nn) and len(structure) > 1:
+    if (add_nn_stats or add_comp_nn or add_wyckoff_sites) and len(structure) > 1:
         dm = structure.distance_matrix  # (N, N) 考虑周期性
         np.fill_diagonal(dm, np.inf)
         nn_dists = dm.min(axis=1)  # 每个 site 的最近邻距离
@@ -391,9 +393,77 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             comp_list.append(entry)
         doc["composition"] = comp_list
 
-    # 元素对平均键距 (+ 可选畸变统计 std/min/max)
+    # 元素对平均键距 (+ 可选畸变统计 std/min/max/cn_pair)
     if add_mean_bonds and len(structure) > 1:
         doc["bonds_stats"] = _compute_mean_bonds(structure, include_stats=add_bond_stats)
+
+    # E(3) 与超胞严格不变的对称不等价 Wyckoff 晶位局域环境
+    if add_wyckoff_sites and len(structure) > 0:
+        wyck = _compute_wyckoff_sites(
+            structure,
+            angle_info=angle_info,
+            ewald_energies=ewald_energies,
+            nn_dists=nn_dists,
+        )
+        if wyck:
+            doc["wyckoff_sites"] = wyck
+
+    # 原胞级紧凑空间原子位点 + E(3)/PBC/超胞严格不变的几何表示
+    if add_spatial_sites and len(structure) > 0:
+        from model.spatial import compute_spatial_pair_features, compute_spatial_knn_vectors
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")
+                prim = structure.get_primitive_structure()
+        except Exception:
+            prim = structure
+
+        include_site_ewald = bool(add_ewald or add_comp_ewald)
+        prim_ewald = None
+        if include_site_ewald:
+            if len(prim) == len(structure) and ewald_energies is not None:
+                prim_ewald = ewald_energies
+            elif len(prim) <= 48:
+                prim_ewald = _compute_ewald_site_energies(prim)
+
+        # 按严格 E(3) & 超胞不变键确定性排序，避免超胞还原后原子次序差异
+        site_order = list(range(len(prim)))
+        site_order.sort(
+            key=lambda idx: (
+                str(prim[idx].specie),
+                round(float(prim_ewald[idx]), 3) if prim_ewald is not None else 0.0,
+            )
+        )
+        max_spatial = 48
+        if len(site_order) > max_spatial:
+            # 均匀按元素分层抽样保留 <= 48 个原胞原子
+            step = len(site_order) / float(max_spatial)
+            site_order = [site_order[int(k * step)] for k in range(max_spatial)]
+
+        sp_sites = []
+        frac_list = []
+        for idx in site_order:
+            entry = {"element": str(prim[idx].specie)}
+            if prim_ewald is not None:
+                entry["site_ewald"] = round(float(prim_ewald[idx]), 4)
+            sp_sites.append(entry)
+            frac_list.append(prim[idx].frac_coords)
+
+        frac_arr = np.asarray(frac_list, dtype=np.float64)
+        doc["spatial_sites"] = sp_sites
+        doc["_spatial_pair_feats"] = compute_spatial_pair_features(
+            frac_arr,
+            lattice=prim.lattice.matrix,
+            frac_coords=True,
+            r_cut=6.5,
+            r_ang=4.5,
+        )
+        doc["_spatial_knn"] = compute_spatial_knn_vectors(
+            frac_arr,
+            lattice=prim.lattice.matrix,
+            frac_coords=True,
+            k_neighbors=24,
+        )
 
     if target_val is not None:
         doc["target"] = round(float(target_val), 6)
@@ -636,8 +706,87 @@ def _compute_mean_bonds(structure, cutoff_factor: float = 1.3, include_stats: bo
             item["dist_std"] = round(float(np.std(dists)), 4)
             item["dist_min"] = round(float(np.min(dists)), 4)
             item["dist_max"] = round(float(np.max(dists)), 4)
+            item["cn_pair"] = round(float(len(dists)) / float(n_sites), 4)
         result.append(item)
     result.sort(key=lambda x: x["dist"])
+    return result
+
+
+def _compute_wyckoff_sites(structure,
+                           angle_info: Optional[Dict[int, dict]] = None,
+                           ewald_energies: Optional[List[float]] = None,
+                           nn_dists: Optional[List[float]] = None,
+                           max_orbits: int = 12) -> List[dict]:
+    """
+    计算严格 E(3) 不变且超胞不变的对称不等价 Wyckoff 晶位局域环境。
+
+    每个 Wyckoff 轨道汇总同轨道原子的多重度占比 (mult_ratio)、最近邻距离、
+    配位数、键角统计与 Ewald 静电势，避免原始坐标破坏旋转/平移/超胞不变性，
+    同时保留同元素不同晶位（如四面体位 vs 八面体位、顶氧 vs 平面氧）的区分度。
+    """
+    n_sites = len(structure)
+    if n_sites == 0:
+        return []
+
+    orbits = None
+    try:
+        from pymatgen.symmetry.analyzer import SpacegroupAnalyzer
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            sga = SpacegroupAnalyzer(structure, symprec=0.1)
+            sym_struct = sga.get_symmetrized_structure()
+            orbits = [list(idxs) for idxs in sym_struct.equivalent_indices if idxs]
+    except Exception:
+        orbits = None
+
+    if not orbits:
+        if n_sites <= max_orbits:
+            orbits = [[i] for i in range(n_sites)]
+        else:
+            from collections import defaultdict
+            by_el = defaultdict(list)
+            for i, st in enumerate(structure):
+                by_el[str(st.specie)].append(i)
+            orbits = list(by_el.values())
+
+    # 按多重度降序、元素符号与首最近邻距离排序，确定性且与输入原子顺序无关
+    def _orbit_sort_key(idxs):
+        elem = str(structure[idxs[0]].specie)
+        if nn_dists is not None:
+            o_nn = [nn_dists[i] for i in idxs if i < len(nn_dists)]
+            nn_m = float(np.mean(o_nn)) if o_nn else 0.0
+        else:
+            nn_m = 0.0
+        return (-len(idxs), elem, round(nn_m, 3))
+
+    orbits.sort(key=_orbit_sort_key)
+    orbits = orbits[:max_orbits]
+
+    result = []
+    for idxs in orbits:
+        elem = str(structure[idxs[0]].specie)
+        entry = {
+            "element": elem,
+            "mult_ratio": round(float(len(idxs)) / float(n_sites), 4),
+        }
+        if nn_dists is not None:
+            o_nn = [nn_dists[i] for i in idxs if i < len(nn_dists)]
+            if o_nn:
+                entry["nn"] = round(float(np.mean(o_nn)), 4)
+        if angle_info:
+            o_cn = [angle_info[i]["cn"] for i in idxs if i in angle_info]
+            o_avg = [angle_info[i]["avg_angle"] for i in idxs if i in angle_info and angle_info[i]["cn"] >= 2]
+            o_min = [angle_info[i]["min_angle"] for i in idxs if i in angle_info and angle_info[i]["cn"] >= 2]
+            if o_cn:
+                entry["cn"] = round(float(np.mean(o_cn)), 3)
+            if o_avg:
+                entry["angle_mean"] = round(float(np.mean(o_avg)), 2)
+                entry["angle_min"] = round(float(np.min(o_min)), 2)
+        if ewald_energies is not None:
+            o_ew = [ewald_energies[i] for i in idxs if i < len(ewald_energies)]
+            if o_ew:
+                entry["ewald"] = round(float(np.mean(o_ew)), 4)
+        result.append(entry)
     return result
 
 
@@ -761,6 +910,8 @@ class MatbenchLoader:
         add_comp_angles = opts.get("add_comp_angles", False)
         add_bond_stats = opts.get("add_bond_stats", False)
         add_rich_element_props = opts.get("add_rich_element_props", False)
+        add_wyckoff_sites = opts.get("add_wyckoff_sites", False)
+        add_spatial_sites = opts.get("add_spatial_sites", False)
 
         # ── 尝试加载缓存 ──
         cache_path = self._cache_path(task_name, max_tokens, add_angles,
@@ -775,7 +926,9 @@ class MatbenchLoader:
                                       include_test_targets,
                                       add_comp_angles=add_comp_angles,
                                       add_bond_stats=add_bond_stats,
-                                      add_rich_element_props=add_rich_element_props)
+                                      add_rich_element_props=add_rich_element_props,
+                                      add_wyckoff_sites=add_wyckoff_sites,
+                                      add_spatial_sites=add_spatial_sites)
         if cache_path.exists():
             print(f"  💾 Loading cached data: {cache_path}")
             import pickle
@@ -830,6 +983,10 @@ class MatbenchLoader:
             extras.append("add_bond_stats")
         if add_rich_element_props:
             extras.append("add_rich_element_props")
+        if add_wyckoff_sites:
+            extras.append("add_wyckoff_sites")
+        if add_spatial_sites:
+            extras.append("add_spatial_sites")
         extras_msg = f", {', '.join(extras)}" if extras else ""
         print(f"  ⏳ Converting structures to JSON "
               f"(max_tokens={max_tokens}{extras_msg})...")
@@ -864,6 +1021,8 @@ class MatbenchLoader:
                 add_comp_angles=add_comp_angles,
                 add_bond_stats=add_bond_stats,
                 add_rich_element_props=add_rich_element_props,
+                add_wyckoff_sites=add_wyckoff_sites,
+                add_spatial_sites=add_spatial_sites,
             )
 
         import os
@@ -928,7 +1087,9 @@ class MatbenchLoader:
                     include_test_targets,
                     add_comp_angles: bool = False,
                     add_bond_stats: bool = False,
-                    add_rich_element_props: bool = False):
+                    add_rich_element_props: bool = False,
+                    add_wyckoff_sites: bool = False,
+                    add_spatial_sites: bool = False):
         """生成缓存文件路径（包含所有影响数据内容的参数）。"""
         import pathlib
         cache_dir = pathlib.Path(__file__).parent / "cache"
@@ -949,6 +1110,8 @@ class MatbenchLoader:
         cangles_tag = "_cangles" if add_comp_angles else ""
         bstats_tag = "_bstats" if add_bond_stats else ""
         relprops_tag = "_relprops" if add_rich_element_props else ""
+        wyck_tag = "_wyck" if add_wyckoff_sites else ""
+        spatial_tag = "_spatial" if add_spatial_sites else ""
         if split_strategy == "official":
             split_tag = f"_official_f{fold}_val{val_ratio:g}"
         elif split_strategy == "random":
@@ -956,7 +1119,7 @@ class MatbenchLoader:
         else:
             raise ValueError(f"Unknown split_strategy={split_strategy!r}")
         test_target_tag = "_testtargets" if include_test_targets else "_blindtest"
-        return cache_dir / f"{task_name}_t{max_tokens}{angles_tag}{bonds_tag}{comp_tag}{dropcoords_tag}{ewald_tag}{elprops_tag}{comp_ewald_tag}{sg_tag}{dens_tag}{nn_tag}{cnn_tag}{cewalds_tag}{cnns_tag}{mbonds_tag}{cangles_tag}{bstats_tag}{relprops_tag}{split_tag}{test_target_tag}_seed{seed}.pkl"
+        return cache_dir / f"{task_name}_t{max_tokens}{angles_tag}{bonds_tag}{comp_tag}{dropcoords_tag}{ewald_tag}{elprops_tag}{comp_ewald_tag}{sg_tag}{dens_tag}{nn_tag}{cnn_tag}{cewalds_tag}{cnns_tag}{mbonds_tag}{cangles_tag}{bstats_tag}{relprops_tag}{wyck_tag}{spatial_tag}{split_tag}{test_target_tag}_seed{seed}.pkl"
 
     def _split_docs(self, df, docs, target_col, test_ratio: float, seed: int):
         """Populate train_docs/val_docs/test_docs with no test leakage."""
