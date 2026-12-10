@@ -920,6 +920,8 @@ def main():
                         help="Evaluate held-out test each epoch. Keep off during model selection.")
     parser.add_argument("--batch-size", type=int, default=None,
                         help="Override TrainConfig.batch_size")
+    parser.add_argument("--max-tokens", type=int, default=None,
+                        help="Override ModelConfig.max_tokens (e.g. 384 for large-cell Full + N=128)")
     parser.add_argument("--lr", type=float, default=None,
                         help="Override TrainConfig.lr")
     parser.add_argument("--dropout", type=float, default=None,
@@ -1121,6 +1123,8 @@ def main():
     model_config, train_config = get_configs(args.model_size, arch=args.arch)
     if args.batch_size is not None:
         train_config.batch_size = args.batch_size
+    if args.max_tokens is not None:
+        model_config.max_tokens = args.max_tokens
     if args.lr is not None:
         train_config.lr = args.lr
     if args.dropout is not None:
