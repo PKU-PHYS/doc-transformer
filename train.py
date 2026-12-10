@@ -1034,6 +1034,9 @@ def main():
     parser.add_argument("--use-mlp-text-proj", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable 2-layer MLP text projection on FrozenLM embeddings")
+    parser.add_argument("--use-countsketch-text", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable zero-init open-vocab CountSketch string ID residual encoder")
     parser.add_argument("--use-balanced-emb-norm", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Balance initial RMS scales across FrozenLM, path, mantissa, and exponent embeddings")
@@ -1206,6 +1209,8 @@ def main():
         model_config.use_plr_numeric = args.use_plr_numeric
     if args.use_mlp_text_proj is not None:
         model_config.use_mlp_text_proj = args.use_mlp_text_proj
+    if args.use_countsketch_text is not None:
+        model_config.use_countsketch_text = args.use_countsketch_text
     if args.use_balanced_emb_norm is not None:
         model_config.use_balanced_emb_norm = args.use_balanced_emb_norm
     if args.decode_head_type is not None:

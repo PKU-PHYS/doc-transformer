@@ -32,6 +32,9 @@ class TokenEmbedding(nn.Module):
             use_plr_numeric=config.use_plr_numeric,
             use_mlp_text_proj=config.use_mlp_text_proj,
             balanced_norm=config.use_balanced_emb_norm,
+            use_countsketch_text=config.use_countsketch_text,
+            countsketch_buckets=config.countsketch_buckets,
+            countsketch_dim=config.countsketch_dim,
         )
         
         self.path_encoder = GRUPathEncoder(

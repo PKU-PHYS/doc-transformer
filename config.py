@@ -100,6 +100,10 @@ class ModelConfig:
     use_plr_numeric: bool = False
     # 2 层非线性文本投影 (Linear -> RMSNorm -> SiLU -> Linear)，增强冻结 LM 对短符号的区分度
     use_mlp_text_proj: bool = False
+    # 通用零初始化 CountSketch 开放词表字符串 ID 残差支路 (H=2, M=1024, D_id=32, 零领域预计算)
+    use_countsketch_text: bool = False
+    countsketch_buckets: int = 1024
+    countsketch_dim: int = 32
     # 均衡模态/路径尺度归一化：修复 FrozenLM (norm=1) 与 node_type_emb/exponent_embed (norm≈20) 的 20× 初始尺度失衡
     use_balanced_emb_norm: bool = False
     # 用 JSON path embedding 对数值 token 做字段条件化 FiLM 调制。

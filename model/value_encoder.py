@@ -1,6 +1,59 @@
+import hashlib
+import math
 import torch
 import torch.nn as nn
 from torch import Tensor
+
+
+class CountSketchStringEncoder(nn.Module):
+    """
+    通用零初始化开放词表 CountSketch 字符串 ID 残差编码器（H=2 独立带符号哈希表）。
+    - 使用跨进程/跨平台完全确定性的 blake2b 哈希（带内存缓存，零热路径开销）。
+    - 输出投影严格零初始化：训练第 0 步与纯 FrozenLM 完全等价；训练中端到端为任意高频短符号
+      （化学元素、空间群、股票代码、氨基酸残基、传感器 ID 等）学出零预计算的稠密身份流形。
+    """
+
+    def __init__(self, d_model: int, num_buckets: int = 1024, id_dim: int = 32):
+        super().__init__()
+        self.num_buckets = int(num_buckets)
+        self.id_dim = int(id_dim)
+        self.inv_sqrt_h = 1.0 / math.sqrt(2.0)
+        self.table0 = nn.Embedding(self.num_buckets, self.id_dim)
+        self.table1 = nn.Embedding(self.num_buckets, self.id_dim)
+        self.out_proj = nn.Linear(self.id_dim, d_model, bias=False)
+        nn.init.zeros_(self.out_proj.weight)
+        self._hash_cache: dict[str, tuple[int, int, float, float]] = {}
+
+    def _hash_string(self, s: str) -> tuple[int, int, float, float]:
+        cached = self._hash_cache.get(s)
+        if cached is not None:
+            return cached
+        digest = hashlib.blake2b(s.encode("utf-8"), digest_size=8).digest()
+        idx0 = int.from_bytes(digest[0:2], "little") % self.num_buckets
+        idx1 = int.from_bytes(digest[2:4], "little") % self.num_buckets
+        s0 = 1.0 if (digest[4] & 1) == 0 else -1.0
+        s1 = 1.0 if (digest[5] & 1) == 0 else -1.0
+        val = (idx0, idx1, s0, s1)
+        if len(self._hash_cache) < 65536:
+            self._hash_cache[s] = val
+        return val
+
+    def forward(self, raw_strings: list[str], device: torch.device) -> Tensor:
+        if not raw_strings:
+            return torch.zeros(0, self.out_proj.out_features, device=device)
+        idx0_l, idx1_l, s0_l, s1_l = [], [], [], []
+        for s in raw_strings:
+            i0, i1, s0, s1 = self._hash_string(str(s))
+            idx0_l.append(i0)
+            idx1_l.append(i1)
+            s0_l.append(s0)
+            s1_l.append(s1)
+        idx0_t = torch.tensor(idx0_l, dtype=torch.long, device=device)
+        idx1_t = torch.tensor(idx1_l, dtype=torch.long, device=device)
+        s0_t = torch.tensor(s0_l, dtype=torch.float32, device=device).unsqueeze(-1)
+        s1_t = torch.tensor(s1_l, dtype=torch.float32, device=device).unsqueeze(-1)
+        h_id = (s0_t * self.table0(idx0_t) + s1_t * self.table1(idx1_t)) * self.inv_sqrt_h
+        return self.out_proj(h_id)
 
 
 class FourierFeatureEncoder(nn.Module):
@@ -75,7 +128,10 @@ class ValueEncoder(nn.Module):
                  numeric_path_film: bool = False,
                  use_plr_numeric: bool = False,
                  use_mlp_text_proj: bool = False,
-                 balanced_norm: bool = False):
+                 balanced_norm: bool = False,
+                 use_countsketch_text: bool = False,
+                 countsketch_buckets: int = 1024,
+                 countsketch_dim: int = 32):
         super().__init__()
         self.numeric_path_film = numeric_path_film
         self.balanced_norm = balanced_norm
@@ -119,6 +175,14 @@ class ValueEncoder(nn.Module):
             )
         else:
             self.text_proj = nn.Linear(frozen_lm_dim, d_model)
+        if use_countsketch_text:
+            self.countsketch_encoder = CountSketchStringEncoder(
+                d_model=d_model,
+                num_buckets=countsketch_buckets,
+                id_dim=countsketch_dim,
+            )
+        else:
+            self.countsketch_encoder = None
         
         # 布尔型编码：简单的 0/1 标量投影
         self.bool_proj = nn.Linear(1, d_model)
@@ -209,7 +273,11 @@ class ValueEncoder(nn.Module):
                 raise ValueError(f"lm_embeddings 数量 ({lm_embeddings.shape[0]}) 与字符串节点数量 ({len(str_indices)}) 不符")
             # 注意：lm_embeddings 是已经在 GPU 上的张量
             str_in = lm_embeddings * self.text_rms_scale if self.balanced_norm else lm_embeddings
-            out[str_indices] = self.text_proj(str_in).to(out.dtype)
+            str_emb = self.text_proj(str_in)
+            if self.countsketch_encoder is not None:
+                str_raw = [raw_values[i] for i in str_indices]
+                str_emb = str_emb + self.countsketch_encoder(str_raw, device=device)
+            out[str_indices] = str_emb.to(out.dtype)
             
         if bool_indices:
             bool_tensor = torch.tensor(bool_vals, dtype=torch.float32, device=device).unsqueeze(1) # (N_bool, 1)
