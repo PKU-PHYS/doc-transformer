@@ -214,6 +214,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         3) preserve exact context invariance & batch padding invariance under K>1,
         4) flow finite gradients to spatial_pv_proj, edge_to_bias, mask_query_offsets, multi_mask_w.
         """
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -323,6 +324,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
     def test_unified_entity_norm_and_swiglu_multiquery_head(self):
         """Unified pure-Transformer architecture: conditional entity-normalized Pair-Value
         injection + Residual SwiGLU Multi-Query [MASK]_K readout (for heavy-tailed targets)."""
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -391,6 +393,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
     def test_dynamic_entity_edge_coevolution_and_invariance(self):
         """Layer-wise dynamic entity-edge co-evolution updates (B, N, N, d_edge) across
         depth while preserving exact O(3)/supercell invariance and batch padding invariance."""
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -472,6 +475,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         2. Exact O(3) rotation + translation invariance on non-periodic 3D JSON
         3. Exact PBC supercell + variable-N batch padding invariance on crystals
         4. Non-zero gradients across sigma_proj, rad_bias, val_geo, qkv, out_proj."""
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -601,6 +605,138 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             pp = model.predict_masked_numbers(model(bl_p, pm_p, bias_indices=bi_p), [(1, next(iter(bm_p[1].keys())))])
             ps = model.predict_masked_numbers(model(bl_s, pm_s, bias_indices=bi_s), [(0, next(iter(bm_s[0].keys())))])
         self.assertTrue(torch.allclose(pp, ps, atol=1e-4), f"Padding mismatch: pp={pp.item()} vs ps={ps.item()}")
+
+    def test_dual_space_ewald_o3_pbc_supercell_and_gradients(self):
+        """dual_space: Real-Space Adaptive Frame + Exact Reciprocal Ewald/Yukawa/Bloch
+        + Main-SDPA Pair-Value + Triangle Update must:
+        1) reproduce the textbook NaCl Madelung constant (1.747565) in channel 8,
+        2) preserve exact O(3) rotation+reflection+translation invariance on dual_feats,
+        3) preserve exact supercell + O(3) prediction invariance and batch padding invariance,
+        4) flow step-0 finite gradients to BOTH spatial_encoder (reciprocal Ewald + triangle + Pair-Value)
+           and frame_spatial_layers (real-space adaptive frame + directional moments),
+        5) bypass cleanly on non-spatial JSON.
+        """
+        import math
+        from pymatgen.core import Lattice, Structure
+        from data.matbench.dataset import MatbenchDataset
+        from data.matbench.loader import structure_to_json
+        from data.base import collate_fn
+        from model.spatial import compute_dual_space_pair_feats, DUAL_PAIR_DIM
+
+        # 1) Physics check: NaCl primitive cell Madelung constant alpha_M = 1.747565
+        a = 5.64
+        nacl_L = np.array([[0.0, a / 2, a / 2], [a / 2, 0.0, a / 2], [a / 2, a / 2, 0.0]])
+        nacl_frac = np.array([[0.0, 0.0, 0.0], [0.5, 0.5, 0.5]])
+        df_nacl = compute_dual_space_pair_feats(nacl_frac, lattice=nacl_L, frac_coords=True)
+        self.assertEqual(df_nacl.shape, (2, 2, DUAL_PAIR_DIM))
+        self.assertTrue(torch.isfinite(df_nacl).all())
+        g_same = math.sinh(float(df_nacl[0, 0, 8].item()))
+        g_opp = math.sinh(float(df_nacl[0, 1, 8].item()))
+        madelung = -(a / 2.0) * (g_same - g_opp)
+        self.assertAlmostEqual(madelung, 1.747565, delta=0.02, msg=f"NaCl Madelung={madelung}")
+
+        # 2) O(3) improper rotation (reflection + rotation) + translation invariance on BaTiO3
+        base = Structure(
+            Lattice.tetragonal(4.0, 4.15),
+            ["Ba", "Ti", "O", "O", "O"],
+            [[0, 0, 0], [0.5, 0.5, 0.52], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+        )
+        ang = 1.13
+        R = np.array([
+            [np.cos(ang), -np.sin(ang), 0.0],
+            [np.sin(ang),  np.cos(ang), 0.0],
+            [0.0, 0.0, -1.0],  # improper rotation (det = -1)
+        ])
+        df1 = compute_dual_space_pair_feats(base.frac_coords, lattice=base.lattice.matrix, frac_coords=True)
+        df2 = compute_dual_space_pair_feats(
+            (base.cart_coords @ R.T) + np.array([3.7, -2.1, 5.4]),
+            lattice=base.lattice.matrix @ R.T,
+            frac_coords=False,
+        )
+        self.assertTrue(
+            torch.allclose(df1.float(), df2.float(), rtol=2e-2, atol=2e-2),
+            f"max diff={(df1.float() - df2.float()).abs().max().item()}",
+        )
+
+        # 3) End-to-end dual_space model: supercell + O(3) + padding invariance + step-0 gradients
+        sup = base.copy()
+        sup.make_supercell([2, 1, 1])
+        rot_sup = Structure(
+            Lattice(sup.lattice.matrix @ R.T),
+            [str(s.specie) for s in sup],
+            [s.frac_coords for s in sup],
+        )
+        s_small = Structure(Lattice.cubic(3.5), ["Fe", "Fe"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+        opts = dict(add_composition=True, drop_coords=True, add_spatial_sites=True)
+        d1 = structure_to_json(base, target_val=1.5, **opts)
+        d2 = structure_to_json(rot_sup, target_val=1.5, **opts)
+        d3 = structure_to_json(s_small, target_val=0.8, **opts)
+        self.assertIn("_spatial_dual_feats", d1)
+        self.assertFalse(any("site_ewald" in s for s in d1["spatial_sites"]))
+
+        ds1 = MatbenchDataset([d1], max_tokens=256)
+        ds2 = MatbenchDataset([d2], max_tokens=256)
+        ds_pair = MatbenchDataset([d1, d3], max_tokens=256)
+
+        torch.manual_seed(17)
+        mcfg, _ = get_configs("small", arch="dual_space")
+        self.assertEqual(mcfg.spatial_mode, "dual_space")
+        self.assertTrue(mcfg.use_spatial_pure_attn)
+        self.assertTrue(mcfg.use_spatial_entity_norm)
+        mcfg.frozen_lm_dim = 16
+        mcfg.d_model = 32
+        mcfg.n_layers = 2
+        mcfg.n_heads = 4
+        mcfg.d_ff = 64
+        mcfg.dropout = 0.0
+        mcfg.spatial_d_edge = 16
+        mcfg.multi_mask_k = 4
+
+        lm = _DummyFrozenLM(16)
+        model = DocumentTransformer(mcfg, lm)
+        model.set_target_scaler(1.0, 1.0)
+        self.assertIsNotNone(model.transformer.spatial_encoder)
+        self.assertIsNotNone(model.transformer.frame_spatial_layers)
+
+        bl1, bm1, pm1, bi1 = collate_fn([ds1[0]], max_tokens=256)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        for _ in range(2):
+            opt.zero_grad()
+            out = model(bl1, pm1, bias_indices=bi1)
+            loss = model.compute_loss(out, bl1, bm1)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            opt.step()
+
+        # Gradients must flow to BOTH reciprocal/triangle/Pair-Value branch AND real-space frame branch
+        self.assertGreater(model.transformer.spatial_encoder.edge_to_bias.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.spatial_encoder.tri_update.out_proj.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].spatial_pv_proj.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.frame_spatial_layers[0].sigma_proj.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.frame_spatial_layers[0].val_geo[0].weight.grad.abs().sum().item(), 0.0)
+
+        model.eval()
+        bl2, bm2, pm2, bi2 = collate_fn([ds2[0]], max_tokens=256)
+        with torch.no_grad():
+            p1 = model.predict_masked_numbers(model(bl1, pm1, bias_indices=bi1), [(0, next(iter(bm1[0].keys())))])
+            p2 = model.predict_masked_numbers(model(bl2, pm2, bias_indices=bi2), [(0, next(iter(bm2[0].keys())))])
+        self.assertTrue(torch.allclose(p1, p2, rtol=5e-3, atol=1e-2), f"Supercell+O(3) mismatch: {p1.item()} vs {p2.item()}")
+
+        bl_p, bm_p, pm_p, bi_p = collate_fn([ds_pair[0], ds_pair[1]], max_tokens=256)
+        bl_s, bm_s, pm_s, bi_s = collate_fn([ds_pair[1]], max_tokens=256)
+        with torch.no_grad():
+            pp = model.predict_masked_numbers(model(bl_p, pm_p, bias_indices=bi_p), [(1, next(iter(bm_p[1].keys())))])
+            ps = model.predict_masked_numbers(model(bl_s, pm_s, bias_indices=bi_s), [(0, next(iter(bm_s[0].keys())))])
+        self.assertTrue(torch.allclose(pp, ps, atol=1e-4), f"Padding mismatch: {pp.item()} vs {ps.item()}")
+
+        # Non-spatial JSON clean bypass
+        ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
+        ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
+        ns_bias = compute_single_structural_bias(ns_leaves)
+        bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
+        with torch.no_grad():
+            out_n = model(bl_n, pm_n, bias_indices=bi_n)
+        self.assertTrue(torch.isfinite(out_n).all())
 
 
 if __name__ == "__main__":

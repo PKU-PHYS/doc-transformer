@@ -855,7 +855,7 @@ def main():
                         help=f"Model size preset ({', '.join(MODEL_PRESETS.keys())})")
     parser.add_argument("--arch", type=str, default="unified",
                         choices=list(ARCH_PRESETS.keys()),
-                        help="Architecture preset: unified / spatial_frame / spatial_hybrid / modern / modern_mhc / modern_fast / baseline")
+                        help="Architecture preset: unified / dual_space / spatial_frame / spatial_hybrid / modern / modern_mhc / modern_fast / baseline")
     from data.matbench.configs import (
         register_args as register_matbench_args,
         validate_args as validate_matbench_args,
@@ -958,8 +958,8 @@ def main():
     parser.add_argument("--use-spatial-dynamic-edge", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable layer-wise dynamic entity-edge co-evolution (updates N x N edge states every 2 layers)")
-    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame"],
-                        help="Spatial geometry attention mode: pair (40-dim pairwise) or frame (zero-histogram multi-image periodic potential + dynamic directional moments)")
+    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame", "dual_space"],
+                        help="Spatial geometry attention mode: pair (40-dim pairwise), frame (zero-histogram multi-image periodic potential), or dual_space (real-space adaptive frame + exact reciprocal Ewald/Yukawa/Bloch + main-SDPA Pair-Value)")
     parser.add_argument("--spatial-k-neighbors", type=int, default=None,
                         help="Number of nearest spatial/periodic neighbors K in spatial-mode=frame (default 24)")
     parser.add_argument("--spatial-d-edge", type=int, default=None,

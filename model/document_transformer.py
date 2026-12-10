@@ -122,7 +122,7 @@ class DocumentTransformer(nn.Module):
                     bi_ext = {}
                     for name, val in bias_indices.items():
                         if name in (
-                            "spatial_pair_feats", "spatial_entity_valid",
+                            "spatial_pair_feats", "spatial_dual_feats", "spatial_entity_valid",
                             "spatial_nbr_idx", "spatial_nbr_vec", "spatial_nbr_mask",
                         ):
                             bi_ext[name] = val

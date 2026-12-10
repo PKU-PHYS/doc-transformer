@@ -74,10 +74,12 @@ class MatbenchDataset(Dataset):
             self._n_truncated = 0
             self._raw_spatial_feats = []
             self._raw_spatial_knn = []
+            self._raw_spatial_dual = []
 
             for i, doc in enumerate(docs):
                 sp_feats = doc.get("_spatial_pair_feats") if isinstance(doc, dict) else None
                 sp_knn = doc.get("_spatial_knn") if isinstance(doc, dict) else None
+                sp_dual = doc.get("_spatial_dual_feats") if isinstance(doc, dict) else None
                 if isinstance(doc, dict) and any(k.startswith("_spatial") for k in doc):
                     parse_doc = {k: v for k, v in doc.items() if not k.startswith("_spatial")}
                 else:
@@ -127,6 +129,7 @@ class MatbenchDataset(Dataset):
                 self._target_indices.append(target_idx)
                 self._raw_spatial_feats.append(sp_feats)
                 self._raw_spatial_knn.append(sp_knn)
+                self._raw_spatial_dual.append(sp_dual)
 
                 if (i + 1) % 10000 == 0:
                     print(f"      ... {i+1}/{len(docs)} parsed")
@@ -137,6 +140,7 @@ class MatbenchDataset(Dataset):
             self._precompute_structural_bias()
             self._raw_spatial_feats = None
             self._raw_spatial_knn = None
+            self._raw_spatial_dual = None
 
             # ── 保存缓存 ──
             if cache_path:
@@ -163,10 +167,12 @@ class MatbenchDataset(Dataset):
         print(f"    ⏳ Precomputing structural bias for {n} samples...")
         raw_sp = getattr(self, "_raw_spatial_feats", None)
         raw_knn = getattr(self, "_raw_spatial_knn", None)
+        raw_dual = getattr(self, "_raw_spatial_dual", None)
         has_any_pair = raw_sp is not None and any(x is not None for x in raw_sp)
         has_any_knn = raw_knn is not None and any(x is not None for x in raw_knn)
-        has_any_spatial = has_any_pair or has_any_knn
-        from model.spatial import SPATIAL_FEAT_DIM
+        has_any_dual = raw_dual is not None and any(x is not None for x in raw_dual)
+        has_any_spatial = has_any_pair or has_any_knn or has_any_dual
+        from model.spatial import SPATIAL_FEAT_DIM, DUAL_PAIR_DIM
 
         k_nbr_default = 24
         if has_any_knn:
@@ -181,9 +187,12 @@ class MatbenchDataset(Dataset):
             if has_any_spatial:
                 sp_feats = raw_sp[i] if (raw_sp is not None and i < len(raw_sp)) else None
                 sp_knn = raw_knn[i] if (raw_knn is not None and i < len(raw_knn)) else None
+                sp_dual = raw_dual[i] if (raw_dual is not None and i < len(raw_dual)) else None
                 n_ent = 0
                 if sp_knn is not None and sp_knn[0].size(0) > 0:
                     n_ent = int(sp_knn[0].size(0))
+                elif sp_dual is not None and sp_dual.size(0) > 0:
+                    n_ent = int(sp_dual.size(0))
                 elif sp_feats is not None and sp_feats.size(0) > 0:
                     n_ent = int(sp_feats.size(0))
                 leaf_ent = torch.full((len(leaves),), -1, dtype=torch.int16)
@@ -203,6 +212,11 @@ class MatbenchDataset(Dataset):
                         sb["spatial_pair_feats"] = sp_feats
                     else:
                         sb["spatial_pair_feats"] = torch.zeros((0, 0, SPATIAL_FEAT_DIM), dtype=torch.float16)
+                if has_any_dual:
+                    if sp_dual is not None and sp_dual.size(0) > 0:
+                        sb["spatial_dual_feats"] = sp_dual
+                    else:
+                        sb["spatial_dual_feats"] = torch.zeros((0, 0, DUAL_PAIR_DIM), dtype=torch.float16)
                 if has_any_knn:
                     if sp_knn is not None and sp_knn[0].size(0) > 0:
                         sb["spatial_nbr_idx"], sb["spatial_nbr_vec"], sb["spatial_nbr_mask"] = sp_knn

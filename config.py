@@ -68,8 +68,9 @@ class ModelConfig:
     # representations from Transformer entity hidden states and projects dynamic attention bias deltas.
     use_spatial_dynamic_edge: bool = False
     # Spatial attention mechanism:
-    #   "pair"  = precomputed 40-dim pairwise geometry + factorized Pair-Value injection
-    #   "frame" = zero-histogram multi-image Periodic Potential + Attention-Weighted Dynamic Directional Moments
+    #   "pair"       = precomputed 40-dim pairwise geometry + factorized Pair-Value injection
+    #   "frame"      = zero-histogram multi-image Periodic Potential + Attention-Weighted Dynamic Directional Moments
+    #   "dual_space" = zero-histogram Real-Space Adaptive Frame + Exact Reciprocal Ewald/Yukawa/Bloch + Main-SDPA Pair-Value
     spatial_mode: str = "pair"
     spatial_k_neighbors: int = 24
     spatial_d_edge: int = 64
@@ -317,6 +318,28 @@ ARCH_PRESETS = {
             spatial_k_neighbors=24,
             use_spatial_pure_attn=False,
             use_spatial_entity_norm=False,
+            multi_mask_k=8,
+            decode_head_type="mlp",
+        ),
+        "train": dict(
+            optimizer="muon",
+            muon_lr=5e-4,
+            ema_decay=0.995,
+        ),
+    },
+    # Dual-Space Unified Pure Transformer (Real-Space Adaptive Directional Frame
+    # + Exact Reciprocal-Space Ewald/Yukawa/Bloch Green's Functions + Main-SDPA Pair-Value + Triangle Update):
+    # ZERO 40-dim histograms, ZERO external oxidation-state Ewald hacks, full [MASK]<->geometry coupling.
+    "dual_space": {
+        "model": dict(
+            **_MODERN_CORE_MODEL,
+            use_attn_res=False,
+            use_spatial=True,
+            spatial_mode="dual_space",
+            spatial_k_neighbors=24,
+            use_spatial_pure_attn=True,
+            use_spatial_entity_norm=True,
+            spatial_d_edge=64,
             multi_mask_k=8,
             decode_head_type="mlp",
         ),

@@ -410,7 +410,11 @@ def structure_to_json(structure, target_val: Optional[float] = None,
 
     # 原胞级紧凑空间原子位点 + E(3)/PBC/超胞严格不变的几何表示
     if add_spatial_sites and len(structure) > 0:
-        from model.spatial import compute_spatial_pair_features, compute_spatial_knn_vectors
+        from model.spatial import (
+            compute_spatial_pair_features,
+            compute_spatial_knn_vectors,
+            compute_dual_space_pair_feats,
+        )
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")
@@ -463,6 +467,11 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             lattice=prim.lattice.matrix,
             frac_coords=True,
             k_neighbors=24,
+        )
+        doc["_spatial_dual_feats"] = compute_dual_space_pair_feats(
+            frac_arr,
+            lattice=prim.lattice.matrix,
+            frac_coords=True,
         )
 
     if target_val is not None:

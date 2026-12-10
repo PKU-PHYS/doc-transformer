@@ -305,10 +305,11 @@ def collate_fn(batch, max_tokens: int = 512):
     signal_names = list(bias_list[0].keys())
     structural_bias_indices = {}
     _SPATIAL_KEYS = {
-        "spatial_pair_feats", "leaf_entity_id", "spatial_entity_valid",
+        "spatial_pair_feats", "spatial_dual_feats", "leaf_entity_id", "spatial_entity_valid",
         "spatial_nbr_idx", "spatial_nbr_vec", "spatial_nbr_mask",
     }
     has_spatial_pair = ("spatial_pair_feats" in signal_names) and ("leaf_entity_id" in signal_names)
+    has_spatial_dual = ("spatial_dual_feats" in signal_names) and ("leaf_entity_id" in signal_names)
     has_spatial_knn = (
         ("spatial_nbr_idx" in signal_names)
         and ("spatial_nbr_vec" in signal_names)
@@ -326,7 +327,7 @@ def collate_fn(batch, max_tokens: int = 512):
             stacked[b, :t, :t] = sb[name][:t, :t]
         structural_bias_indices[name] = stacked
 
-    if has_spatial_pair or has_spatial_knn:
+    if has_spatial_pair or has_spatial_dual or has_spatial_knn:
         ent_ids = torch.full((B, max_len), -1, dtype=torch.int16)
         for b, sb in enumerate(bias_list):
             le = sb["leaf_entity_id"]
@@ -347,6 +348,21 @@ def collate_fn(batch, max_tokens: int = 512):
                 sp_valid[b, :n] = True
         structural_bias_indices["spatial_pair_feats"] = sp_feats
         structural_bias_indices["spatial_entity_valid"] = sp_valid
+
+    if has_spatial_dual:
+        max_n = max((sb["spatial_dual_feats"].size(0) for sb in bias_list), default=0)
+        c_dual = bias_list[0]["spatial_dual_feats"].size(-1)
+        du_dtype = bias_list[0]["spatial_dual_feats"].dtype
+        du_feats = torch.zeros(B, max_n, max_n, c_dual, dtype=du_dtype)
+        du_valid = torch.zeros(B, max_n, dtype=torch.bool)
+        for b, sb in enumerate(bias_list):
+            n = sb["spatial_dual_feats"].size(0)
+            if n > 0:
+                du_feats[b, :n, :n] = sb["spatial_dual_feats"]
+                du_valid[b, :n] = True
+        structural_bias_indices["spatial_dual_feats"] = du_feats
+        if "spatial_entity_valid" not in structural_bias_indices:
+            structural_bias_indices["spatial_entity_valid"] = du_valid
 
     if has_spatial_knn:
         max_n = max((sb["spatial_nbr_idx"].size(0) for sb in bias_list), default=0)

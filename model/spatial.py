@@ -32,6 +32,7 @@ from torch import Tensor
 from model.json_parser import LeafNode
 
 SPATIAL_FEAT_DIM = 40  # 24 radial RBF + 4 shortest-image scalars + 12 angular 3-body features
+DUAL_PAIR_DIM = 24     # 8 real-space potentials + 1 exact Ewald Green + 7 screened Yukawa + 8 Bloch shells
 
 
 def lattice_params_to_matrix(
@@ -1045,3 +1046,282 @@ class PeriodicFrameSpatialAttention(nn.Module):
         h_ent = h_sum / counts.clamp_min(1.0)
         delta_ent = self.forward_entities(h_ent, nbr_idx, nbr_vec, nbr_mask)
         return delta_ent.gather(1, safe_id.unsqueeze(-1).expand(B, S, D)) * mask_f
+
+
+def _enumerate_lattice_shifts(lattice: np.ndarray, r_cut: float, max_n: int = 6) -> np.ndarray:
+    """Enumerate all Cartesian lattice translation vectors t = n @ L covering sphere radius r_cut."""
+    L = np.asarray(lattice, dtype=np.float64)
+    vol = abs(float(np.linalg.det(L)))
+    if vol < 1e-8:
+        return np.zeros((1, 3), dtype=np.float64)
+    # Exact perpendicular spacing along each lattice axis handles skewed triclinic cells cleanly
+    cross_norms = np.array([
+        np.linalg.norm(np.cross(L[1], L[2])),
+        np.linalg.norm(np.cross(L[2], L[0])),
+        np.linalg.norm(np.cross(L[0], L[1])),
+    ], dtype=np.float64)
+    heights = vol / np.maximum(cross_norms, 1e-8)
+    n_rep = np.minimum(np.ceil(r_cut / np.maximum(heights, 1e-4)).astype(int) + 1, max_n)
+    grid = np.stack(
+        np.meshgrid(
+            np.arange(-n_rep[0], n_rep[0] + 1),
+            np.arange(-n_rep[1], n_rep[1] + 1),
+            np.arange(-n_rep[2], n_rep[2] + 1),
+            indexing="ij",
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+    return grid @ L
+
+
+def _enumerate_halfspace_recip(
+    lattice: np.ndarray,
+    g_max: float,
+    max_vecs: int = 256,
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """
+    Enumerate nonzero reciprocal lattice vectors g = h b1 + k b2 + l b3 in one
+    strictly canonical half-space (since cos(g·dx) = cos(-g·dx)), bounded by ||g|| <= g_max.
+    Returns (g_vecs: (M, 3), g_norms: (M,), volume: float).
+    """
+    L = np.asarray(lattice, dtype=np.float64)
+    vol = abs(float(np.linalg.det(L)))
+    if vol < 1e-8:
+        return np.zeros((0, 3), dtype=np.float64), np.zeros((0,), dtype=np.float64), max(vol, 1e-8)
+    # Rows of G are reciprocal basis vectors b1, b2, b3 satisfying L @ G.T = 2*pi*I
+    G = 2.0 * math.pi * np.linalg.inv(L).T
+    # Exact perpendicular spacing along each direct vector gives tight integer bounds:
+    # For g = h b1 + k b2 + l b3, |h| = |g · a1| / (2*pi) <= ||g|| * ||a1|| / (2*pi)
+    a_norms = np.linalg.norm(L, axis=1)
+    n_max = np.minimum(np.ceil(g_max * a_norms / (2.0 * math.pi)).astype(int) + 1, 8)
+    h_r = np.arange(-n_max[0], n_max[0] + 1)
+    k_r = np.arange(-n_max[1], n_max[1] + 1)
+    l_r = np.arange(-n_max[2], n_max[2] + 1)
+    hkl = np.stack(np.meshgrid(h_r, k_r, l_r, indexing="ij"), axis=-1).reshape(-1, 3)
+    # Canonical half-space: first nonzero index > 0
+    pos = (
+        (hkl[:, 0] > 0)
+        | ((hkl[:, 0] == 0) & (hkl[:, 1] > 0))
+        | ((hkl[:, 0] == 0) & (hkl[:, 1] == 0) & (hkl[:, 2] > 0))
+    )
+    hkl = hkl[pos]
+    g_vecs = hkl @ G  # (M_raw, 3)
+    g_norms = np.linalg.norm(g_vecs, axis=1)
+    keep = (g_norms > 1e-8) & (g_norms <= g_max)
+    g_vecs = g_vecs[keep]
+    g_norms = g_norms[keep]
+    if g_norms.size > max_vecs:
+        # Keep shortest reciprocal shells cleanly (preserving degenerate shells)
+        order = np.argsort(g_norms)
+        cutoff = g_norms[order[max_vecs - 1]] + 1e-6
+        sel = g_norms <= cutoff
+        g_vecs = g_vecs[sel]
+        g_norms = g_norms[sel]
+    return g_vecs, g_norms, vol
+
+
+def compute_dual_space_pair_feats(
+    coords: np.ndarray,
+    lattice: Optional[np.ndarray] = None,
+    frac_coords: bool = False,
+) -> Tensor:
+    """
+    Zero-histogram, E(3)/translation/PBC-invariant Dual-Space Pair Feature Tensor (N, N, 24) fp16:
+      - Channels 0..7   (Real-Space Potentials, 8 dims):
+          is_conn, 1/(1+d_min), d_min/r_scale, log1p(d_min), plus 4 multi-image smooth Gaussian
+          potential sums log1p(sum_n exp(-d^2 / (2 sigma_b^2))) (NO fixed histogram bins!).
+      - Channel  8      (Exact 1/r Periodic Ewald Madelung Green's Function, 1 dim):
+          asinh(G_Ewald(x_i - x_j)) computed purely from coordinates & lattice — ZERO oxidation-state
+          guesses, 100% coverage on all crystals!
+      - Channels 9..15  (7 Exact Screened-Yukawa Periodic Potentials, 7 dims):
+          asinh(G_Yukawa(x_i - x_j; kappa_b)) for Thomas-Fermi screening lengths
+          lambda_b in [1.2, 1.8, 2.8, 4.5, 7.0, 11.0, 18.0] A via overflow-proof erfcx Ewald split.
+      - Channels 16..23 (8 Reciprocal-Space Bloch / Bragg Shell Structure Factors, 8 dims):
+          asinh((8*pi/V) sum_{g in G+} exp(-(||g|| - mu_b)^2 / (2 s^2)) / (1 + ||g||^2) cos(g·dx)).
+
+    For non-periodic 2D/3D JSON (lattice=None), channels 0..7 adaptively rescale to cloud diameter
+    and channels 8..23 are cleanly 0.0.
+    """
+    from scipy.special import erfc, erfcx
+
+    coords_arr = np.asarray(coords, dtype=np.float64)
+    N = coords_arr.shape[0]
+    feats = np.zeros((N, N, DUAL_PAIR_DIM), dtype=np.float32)
+    if N == 0:
+        return torch.from_numpy(feats.astype(np.float16))
+
+    if lattice is not None:
+        L = np.asarray(lattice, dtype=np.float64)
+        vol = abs(float(np.linalg.det(L)))
+        if frac_coords:
+            frac = coords_arr % 1.0
+            cart = frac @ L
+        else:
+            cart = coords_arr
+            frac = (cart @ np.linalg.inv(L)) % 1.0
+            cart = frac @ L
+
+        # Optimal Ewald splitting parameter eta (total Green's function is eta-independent)
+        eta = float(np.clip(math.sqrt(math.pi) * ((max(N, 1) / max(vol * vol, 1e-6)) ** (1.0 / 6.0)), 0.25, 0.65))
+        r_real_max = max(8.0, min(11.0, 4.0 / eta))
+        shifts = _enumerate_lattice_shifts(L, r_real_max)  # (M_s, 3)
+
+        # Pairwise Cartesian differences across all real-space periodic images: (N, N, M_s, 3)
+        base_diff = cart[None, :, :] - cart[:, None, :]    # (N, N, 3)
+        all_diffs = base_diff[:, :, None, :] + shifts[None, None, :, :]
+        all_dists = np.linalg.norm(all_diffs, axis=-1)     # (N, N, M_s)
+        valid_r = all_dists > 1e-6
+
+        # ── Channels 0..7: Real-Space Multi-Image Physical Potentials ──
+        masked_d = np.where(valid_r, all_dists, 1e9)
+        d_min = masked_d.min(axis=-1)                      # (N, N)
+        feats[:, :, 0] = (d_min < 6.5).astype(np.float32)
+        feats[:, :, 1] = (1.0 / (1.0 + d_min)).astype(np.float32)
+        feats[:, :, 2] = np.minimum(d_min / 6.5, 2.0).astype(np.float32)
+        feats[:, :, 3] = np.log1p(np.minimum(d_min, 50.0)).astype(np.float32)
+
+        sigmas = np.array([1.2, 2.0, 3.2, 5.0], dtype=np.float64)
+        d_sq = all_dists * all_dists
+        for b_i, sig in enumerate(sigmas):
+            g_sum = np.where(valid_r & (all_dists < 3.5 * sig), np.exp(-d_sq / (2.0 * sig * sig)), 0.0).sum(axis=-1)
+            feats[:, :, 4 + b_i] = np.log1p(g_sum).astype(np.float32)
+
+        # ── Reciprocal half-space vectors for Ewald + Yukawa + Bloch shells ──
+        g_ew_cut = max(5.2, min(7.2, 4.0 * 2.0 * eta))
+        g_vecs, g_norms, vol_c = _enumerate_halfspace_recip(L, g_ew_cut, max_vecs=256)
+        if g_norms.size > 0:
+            # Phase cos(g · (x_j - x_i)): (N, N, M_g)
+            # Vectorized via cos(g·x_j - g·x_i) = cos(g·x_i)cos(g·x_j) + sin(g·x_i)sin(g·x_j) -> O(N*M_g) trig!
+            phi = cart @ g_vecs.T                          # (N, M_g)
+            c_phi = np.cos(phi)                            # (N, M_g)
+            s_phi = np.sin(phi)                            # (N, M_g)
+            g_sq = g_norms * g_norms                       # (M_g,)
+            inv_4eta2 = 1.0 / (4.0 * eta * eta)
+            pref = 8.0 * math.pi / vol_c
+
+            def _recip_contract(weights: np.ndarray) -> np.ndarray:
+                # sum_m w_m * (cos_i cos_j + sin_i sin_j) = (c * w) @ c.T + (s * w) @ s.T
+                cw = c_phi * weights[None, :]
+                sw = s_phi * weights[None, :]
+                return cw @ c_phi.T + sw @ s_phi.T
+        else:
+            g_sq = np.zeros((0,), dtype=np.float64)
+            inv_4eta2 = 1.0 / (4.0 * eta * eta)
+            pref = 8.0 * math.pi / max(vol, 1e-8)
+
+            def _recip_contract(weights: np.ndarray) -> np.ndarray:
+                return np.zeros((N, N), dtype=np.float64)
+
+        eye_n = np.eye(N, dtype=np.float64)
+        inv_d = np.where(valid_r, 1.0 / np.where(valid_r, all_dists, 1.0), 0.0)
+        eta_d = eta * all_dists
+        eta2_d2 = eta_d * eta_d
+
+        # ── Channel 8: Exact 1/r Periodic Ewald Madelung Green's Function ──
+        ew_real = np.where(valid_r & (eta_d < 4.5), erfc(eta_d) * inv_d, 0.0).sum(axis=-1)
+        if g_norms.size > 0:
+            w_ew = pref * np.exp(-g_sq * inv_4eta2) / g_sq
+            ew_recip = _recip_contract(w_ew)
+        else:
+            ew_recip = 0.0
+        g_ewald = ew_real + ew_recip - (math.pi / (eta * eta * max(vol, 1e-8))) - eye_n * (2.0 * eta / math.sqrt(math.pi))
+        feats[:, :, 8] = np.arcsinh(np.clip(g_ewald, -1e4, 1e4)).astype(np.float32)
+
+        # ── Channels 9..15: 7 Exact Screened-Yukawa Periodic Potentials (overflow-proof erfcx) ──
+        lambdas = np.array([1.2, 1.8, 2.8, 4.5, 7.0, 11.0, 18.0], dtype=np.float64)
+        for k_i, lam in enumerate(lambdas):
+            kappa = 1.0 / lam
+            k_over_2eta = kappa / (2.0 * eta)
+            k2_over_4eta2 = k_over_2eta * k_over_2eta
+            # Exact real-space term using erfcx: exp(-eta^2 d^2 - k^2/(4 eta^2)) * [erfcx(eta d + k/2eta) + erfcx(eta d - k/2eta)] / (2d)
+            # Only evaluate where eta_d < 4.5 + k_over_2eta (outside is < 1e-9)
+            active = valid_r & (eta_d < (4.5 + k_over_2eta))
+            arg_p = np.where(active, eta_d + k_over_2eta, 10.0)
+            arg_m = np.where(active, eta_d - k_over_2eta, 10.0)
+            env = np.where(active, np.exp(-np.minimum(eta2_d2 + k2_over_4eta2, 700.0)), 0.0)
+            # For arg_m < 0, erfcx(z) = 2*exp(z^2) - erfcx(-z); safely compute via exp(-kappa*d)*erfc(arg_m) when arg_m < 0!
+            term_p = env * erfcx(arg_p)
+            term_m = np.where(
+                arg_m >= 0.0,
+                env * erfcx(np.maximum(arg_m, 0.0)),
+                np.exp(-np.minimum(kappa * all_dists, 700.0)) * erfc(arg_m),
+            )
+            yk_real = np.where(active, 0.5 * (term_p + term_m) * inv_d, 0.0).sum(axis=-1)
+            if g_norms.size > 0:
+                denom = g_sq + kappa * kappa
+                w_yk = pref * np.exp(-denom * inv_4eta2) / denom
+                yk_recip = _recip_contract(w_yk)
+            else:
+                yk_recip = 0.0
+            yk_g0 = (4.0 * math.pi / max(vol, 1e-8)) * math.exp(-k2_over_4eta2) / (kappa * kappa)
+            yk_self = (2.0 * eta / math.sqrt(math.pi)) * math.exp(-k2_over_4eta2) - kappa * float(erfc(k_over_2eta))
+            g_yk = yk_real + yk_recip + yk_g0 - eye_n * yk_self
+            feats[:, :, 9 + k_i] = np.arcsinh(np.clip(g_yk, -1e4, 1e4)).astype(np.float32)
+
+        # ── Channels 16..23: 8 Reciprocal-Space Bloch / Bragg Shell Structure Factors ──
+        if g_norms.size > 0:
+            mu_g = np.linspace(0.6, 4.8, 8)
+            inv_2sg2 = 1.0 / (2.0 * (0.55 ** 2))
+            base_g = pref / (1.0 + g_sq)
+            for b_i, mu in enumerate(mu_g):
+                w_bl = base_g * np.exp(-((g_norms - mu) ** 2) * inv_2sg2)
+                psi = _recip_contract(w_bl)
+                feats[:, :, 16 + b_i] = np.arcsinh(np.clip(psi, -1e4, 1e4)).astype(np.float32)
+    else:
+        # Non-periodic 2D/3D Euclidean JSON (adaptive scale, zero reciprocal dims)
+        D = coords_arr.shape[1]
+        if D >= 3:
+            cart = coords_arr[:, :3]
+        else:
+            cart = np.pad(coords_arr, ((0, 0), (0, 3 - D)))
+        diffs = cart[None, :, :] - cart[:, None, :]
+        dists = np.linalg.norm(diffs, axis=-1)
+        off_d = dists[dists > 1e-6]
+        r_scale = max(float(np.percentile(off_d, 95)), 1e-3) if off_d.size > 0 else 1.0
+        d_norm = dists / r_scale
+        valid = dists > 1e-6
+        feats[:, :, 0] = valid.astype(np.float32)
+        feats[:, :, 1] = np.where(valid, 1.0 / (1.0 + 3.0 * d_norm), 0.0).astype(np.float32)
+        feats[:, :, 2] = np.minimum(d_norm, 2.0).astype(np.float32)
+        feats[:, :, 3] = np.log1p(d_norm).astype(np.float32)
+        for b_i, sig in enumerate([0.15, 0.30, 0.55, 1.0]):
+            g_val = np.where(valid, np.exp(-(d_norm * d_norm) / (2.0 * sig * sig)), 0.0)
+            feats[:, :, 4 + b_i] = np.log1p(g_val).astype(np.float32)
+
+    return torch.from_numpy(feats.astype(np.float16))
+
+
+def extract_spatial_dual_from_leaves(
+    leaves: List[LeafNode],
+    k_neighbors: int = 24,
+    max_entities: int = 48,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """
+    Universal dual-space extractor for non-periodic 2D/3D JSON documents.
+    Returns (dual_pair_feats, nbr_idx, nbr_vec, nbr_mask, leaf_ent).
+    """
+    ni, nv, nm, leaf_ent = extract_spatial_knn_from_leaves(
+        leaves, k_neighbors=k_neighbors, max_entities=max_entities
+    )
+    N = ni.size(0)
+    if N == 0:
+        return torch.zeros((0, 0, DUAL_PAIR_DIM), dtype=torch.float16), ni, nv, nm, leaf_ent
+    # Reconstruct relative Euclidean coords from leaves for exact non-periodic pair potentials
+    coords = []
+    seen = set()
+    by_ent: Dict[int, Dict[str, float]] = {}
+    for li, lf in enumerate(leaves):
+        e = int(leaf_ent[li].item())
+        if e < 0 or lf.value_type != "number":
+            continue
+        by_ent.setdefault(e, {})[lf.path[-1].lower()] = float(lf.value)
+    for e in range(N):
+        d = by_ent.get(e, {})
+        if "x" in d and "y" in d and "z" in d:
+            coords.append([d["x"], d["y"], d["z"]])
+        elif "x" in d and "y" in d:
+            coords.append([d["x"], d["y"], 0.0])
+        else:
+            coords.append([0.0, 0.0, 0.0])
+    dual_feats = compute_dual_space_pair_feats(np.asarray(coords, dtype=np.float64), lattice=None)
+    return dual_feats, ni, nv, nm, leaf_ent

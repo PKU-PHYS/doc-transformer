@@ -5,7 +5,7 @@ import torch.nn.functional as F
 from typing import Dict, Optional, List, Tuple
 from torch import Tensor
 from config import ModelConfig
-from .spatial import SpatialGeometryEncoder, PeriodicFrameSpatialAttention
+from .spatial import SpatialGeometryEncoder, PeriodicFrameSpatialAttention, DUAL_PAIR_DIM
 
 
 class RMSNorm(nn.Module):
@@ -557,7 +557,7 @@ class GlobalTransformer(nn.Module):
         self.use_spatial = config.use_spatial and config.use_modern_block
         self.spatial_mode = config.spatial_mode if self.use_spatial else "pair"
         self.use_spatial_pure_attn = (
-            config.use_spatial_pure_attn and self.use_spatial and self.spatial_mode == "pair"
+            config.use_spatial_pure_attn and self.use_spatial and self.spatial_mode in ("pair", "dual_space")
         )
 
         # Structural bias 编码器
@@ -699,6 +699,26 @@ class GlobalTransformer(nn.Module):
                     )
                     for _ in range(config.n_layers)
                 ])
+            elif self.use_spatial and self.spatial_mode == "dual_space":
+                self.spatial_encoder = SpatialGeometryEncoder(
+                    d_model=config.d_model,
+                    n_layers=config.n_layers,
+                    n_heads=config.n_heads,
+                    in_dim=DUAL_PAIR_DIM,
+                    d_edge=config.spatial_d_edge,
+                    d_geo=config.spatial_d_geo,
+                    dropout=config.dropout,
+                    use_geo_mp=False,
+                    use_dynamic_edge=config.use_spatial_dynamic_edge,
+                )
+                self.frame_spatial_layers = nn.ModuleList([
+                    PeriodicFrameSpatialAttention(
+                        d_model=config.d_model,
+                        n_heads=config.n_heads,
+                        dropout=config.dropout,
+                    )
+                    for _ in range(config.n_layers)
+                ])
             elif self.use_spatial:
                 self.frame_spatial_layers = None
                 self.spatial_encoder = SpatialGeometryEncoder(
@@ -806,13 +826,14 @@ class GlobalTransformer(nn.Module):
             sp_leaf_ent = None
             sp_pure_ctx = None
             leaf_geo_biases = None
+            pair_feat_key = "spatial_dual_feats" if self.spatial_mode == "dual_space" else "spatial_pair_feats"
             if (
                 self.spatial_encoder is not None
                 and has_bias
-                and "spatial_pair_feats" in bias_indices
+                and pair_feat_key in bias_indices
                 and "leaf_entity_id" in bias_indices
             ):
-                sp_feats = bias_indices["spatial_pair_feats"]
+                sp_feats = bias_indices[pair_feat_key]
                 if sp_feats.size(1) > 0:
                     sp_entity_valid = bias_indices["spatial_entity_valid"]
                     sp_leaf_ent = bias_indices["leaf_entity_id"]
