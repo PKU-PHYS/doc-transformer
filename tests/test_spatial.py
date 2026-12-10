@@ -998,7 +998,8 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         self.assertGreater(model.transformer.multipole_radial_encoder.abs_centers.grad.abs().sum().item(), 0.0)
         self.assertGreater(model.transformer.layers[0].multipole_mixer.edge_upd_out.weight.grad.abs().sum().item(), 0.0)
         self.assertGreater(model.transformer.layers[0].multipole_mixer.u_to_edge_film.weight.grad.abs().sum().item(), 0.0)
-        self.assertGreater(model.transformer.layers[1].multipole_mixer.m_U[3].weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[1].multipole_mixer.m_U_weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].multipole_mixer.phi_net[0].weight.grad.abs().sum().item(), 0.0)
         self.assertGreater(model.transformer.layers[0].qk_log_temp.grad.abs().sum().item(), 0.0)
 
         model.eval()

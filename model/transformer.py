@@ -10,7 +10,8 @@ from .spatial import (
     PeriodicFrameSpatialAttention,
     DUAL_PAIR_DIM,
     GEO_MIXER_RAD_DIM,
-    MULTIPOLE_FLAT_DIM,
+    MULTIPOLE_MAX_M,
+    MULTIPOLE_C,
     GeoRadialBasisEncoder,
     EquivariantGeoMixerLayer,
     MultipoleRadialEncoder,
@@ -901,10 +902,9 @@ class GlobalTransformer(nn.Module):
                     full = torch.zeros(B, H, R + S, R + S, device=x.device, dtype=x.dtype)
                 else:
                     full = F.pad(bias_4d, (R, 0, R, 0), value=0.0)
-                full = full.clone()
-                full[:, :, :R, R:] = full[:, :, :R, R:] + self.reg_to_tok_bias[layer_i].to(x.dtype)
-                full[:, :, R:, :R] = full[:, :, R:, :R] + self.tok_to_reg_bias[layer_i].to(x.dtype)
-                full[:, :, :R, :R] = full[:, :, :R, :R] + self.reg_to_reg_bias[layer_i].to(x.dtype)
+                full[:, :, :R, R:] = self.reg_to_tok_bias[layer_i].to(x.dtype)
+                full[:, :, R:, :R] = self.tok_to_reg_bias[layer_i].to(x.dtype)
+                full[:, :, :R, :R] = self.reg_to_reg_bias[layer_i].to(x.dtype)
                 return full + pad_bias_4d if pad_bias_4d is not None else full
 
             # Optional Universal E(3)-Invariant Spatial Geometry Module
@@ -1061,7 +1061,7 @@ class GlobalTransformer(nn.Module):
                             B, N_m, K_m, self.geo_d_edge, device=x.device, dtype=x.dtype
                         )
                         mp_m_state = torch.zeros(
-                            B, N_m, MULTIPOLE_FLAT_DIM, device=x.device, dtype=x.dtype
+                            B, N_m, 4, MULTIPOLE_MAX_M, MULTIPOLE_C, device=x.device, dtype=x.dtype
                         )
                         mp_u_state = torch.zeros(B, x.size(-1), device=x.device, dtype=x.dtype)
                         mp_ckpt = bool(self.training and N_m > 64)

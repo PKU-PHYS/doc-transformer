@@ -1581,9 +1581,10 @@ class EquivariantGeoMixerLayer(nn.Module):
 
 MULTIPOLE_ORDERS = (1, 2, 3, 4)
 MULTIPOLE_M_DIMS = (3, 5, 7, 9)             # 2*l + 1 -> sum = 24
-MULTIPOLE_CHANS = (16, 12, 8, 8)            # tapered C_l -> sum = 44 scalar channels
-MULTIPOLE_FLAT_DIM = sum(m * c for m, c in zip(MULTIPOLE_M_DIMS, MULTIPOLE_CHANS))  # 236
-MULTIPOLE_TOTAL_C = sum(MULTIPOLE_CHANS)    # 44
+MULTIPOLE_MAX_M = 9                         # padded m-dim for zero-loop batched cuBLAS GEMMs
+MULTIPOLE_C = 12                            # uniform channels per order l -> 4 * 12 = 48 scalar channels
+MULTIPOLE_TOTAL_C = 4 * MULTIPOLE_C         # 48
+MULTIPOLE_FLAT_DIM = 4 * MULTIPOLE_MAX_M * MULTIPOLE_C  # 4 * 9 * 12 = 432 (padded zero slots)
 
 _SQRT3 = math.sqrt(3.0)
 _SQRT3_HALF = 0.5 * math.sqrt(3.0)
@@ -1661,7 +1662,7 @@ def real_spherical_harmonics_1_to_4(unit_dir: Tensor) -> Tensor:
 
 
 class MultipoleRadialEncoder(GeoRadialBasisEncoder):
-    """Precomputes radial basis, C^1 envelope, and l=1..4 unit-norm spherical harmonics ONCE."""
+    """Precomputes radial basis, C^1 envelope, and zero-padded batched l=1..4 harmonics (B,N,4,K,9) ONCE."""
 
     def forward(
         self,
@@ -1670,16 +1671,27 @@ class MultipoleRadialEncoder(GeoRadialBasisEncoder):
         target_dtype: torch.dtype,
     ) -> Tuple[Tensor, Tensor, Tensor]:
         rad_feats, unit_dir, envelope = super().forward(nbr_vec, nbr_mask, torch.float32)
-        Y_14 = real_spherical_harmonics_1_to_4(unit_dir) * nbr_mask.float().unsqueeze(-1)
-        return rad_feats.to(target_dtype), Y_14.to(target_dtype), envelope.to(target_dtype)
+        Y_14 = real_spherical_harmonics_1_to_4(unit_dir) * nbr_mask.float().unsqueeze(-1)  # (B, N, K, 24)
+        B, N, K, _ = Y_14.shape
+        Y_pad = Y_14.new_zeros((B, N, 4, K, MULTIPOLE_MAX_M))
+        Y_pad[:, :, 0, :, :3] = Y_14[..., 0:3]
+        Y_pad[:, :, 1, :, :5] = Y_14[..., 3:8]
+        Y_pad[:, :, 2, :, :7] = Y_14[..., 8:15]
+        Y_pad[:, :, 3, :, :9] = Y_14[..., 15:24]
+        return rad_feats.to(target_dtype), Y_pad.to(target_dtype), envelope.to(target_dtype)
 
 
 class MultipoleEdgeMixerLayer(nn.Module):
     """
-    Lean Single-Gather O(NK) Spherical-Multipole (l=1..4) Edge-Node Mixer +
-    Strictly Supercell-Invariant Global Equilibration State u.
+    Kernel-Fused Single-Gather O(NK) Spherical-Multipole (l=1..4) + Full-Rank Multiplicative
+    Continuous-Filter Edge-Node Mixer + Supercell-Invariant Global Equilibration State u.
 
-    Sits sequentially inside ModernDocEncoderLayer BEFORE Main FlashAttention SDPA.
+    Key properties:
+      - Zero Python loops over harmonic orders (all 4 orders l=1..4 execute in batched cuBLAS GEMMs).
+      - Full-rank d_geo=128 multiplicative continuous-filter convolution (s_nbr * phi_val) fused with
+        persistent directed edges e_ik (d_edge=32) and l=1..4 multipole 3-body/4-body geometry.
+      - Single fused neighbor gather for (s_nbr, s_k_nbr, s_v_nbr) and single gather for M_prev.
+      - Layer-0 skips edge_norm so envelope & radial scale are never erased.
     """
 
     def __init__(
@@ -1694,30 +1706,29 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.d_model = d_model
         self.d_geo = d_geo
         self.d_edge = d_edge
+        self.c_l = MULTIPOLE_C                # 12 per order
+        self.total_c = MULTIPOLE_TOTAL_C      # 48
         self.inv_sqrt_k = 1.0 / math.sqrt(float(k_ref))
-        self.chans = MULTIPOLE_CHANS          # (16, 12, 8, 8) -> total 44
-        self.m_dims = MULTIPOLE_M_DIMS        # (3, 5, 7, 9)   -> total 24
-        self.total_c = MULTIPOLE_TOTAL_C      # 44
-        self.flat_m_dim = MULTIPOLE_FLAT_DIM  # 236
 
-        # Precompute channel-level parity (-1)^l for each of the 44 channels
-        parity = []
-        for l_ord, c_l in zip(MULTIPOLE_ORDERS, self.chans):
-            parity.extend([(-1.0) ** l_ord] * c_l)
-        self.register_buffer("chan_parity", torch.tensor(parity, dtype=torch.float32), persistent=False)
+        # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
+        self.register_buffer(
+            "order_parity",
+            torch.tensor([-1.0, 1.0, -1.0, 1.0], dtype=torch.float32).view(1, 1, 1, 4, 1),
+            persistent=False,
+        )
 
-        # Input scalar & edge norms / projections
+        # Input projections (fused q/k/u/v into 1 Linear!)
         self.in_norm = _SpatialRMSNorm(d_model)
         self.s_in_proj = nn.Linear(d_model, d_geo, bias=False)
+        self.s_to_qkuv = nn.Linear(d_geo, 4 * d_edge, bias=False)
         self.edge_norm = _SpatialRMSNorm(d_edge)
-        self.rad_to_edge = nn.Linear(rad_dim, d_edge)
 
-        # Pairwise context z_ik in R^{d_edge}
-        self.z_q = nn.Linear(d_geo, d_edge, bias=False)
-        self.z_k = nn.Linear(d_geo, d_edge, bias=False)
-        self.z_u = nn.Linear(d_geo, d_edge, bias=False)
-        self.z_v = nn.Linear(d_geo, d_edge, bias=False)
-        self.z_rad = nn.Linear(rad_dim, d_edge, bias=False)
+        # 2-layer continuous radial filter -> (phi_z_scale: d_edge, phi_z_shift: d_edge, phi_val: d_geo)
+        self.phi_net = nn.Sequential(
+            nn.Linear(rad_dim, d_geo),
+            nn.SiLU(),
+            nn.Linear(d_geo, 2 * d_edge + d_geo),
+        )
 
         # Global equilibration state u (strictly intensive [mean, max, min, pop_std]) -> FiLM
         self.u_norm = _SpatialRMSNorm(d_model)
@@ -1730,28 +1741,29 @@ class MultipoleEdgeMixerLayer(nn.Module):
         nn.init.zeros_(self.u_to_edge_film.weight)
         nn.init.zeros_(self.u_to_edge_film.bias)
 
-        # Edge -> multipole directional emission w_dir (44) & neighbor transport gate w_trans (44)
+        # Edge -> multipole directional emission w_dir (48) & neighbor transport gate w_trans (48)
         self.z_to_w = nn.Sequential(
             nn.Linear(d_edge, 2 * self.total_c),
             nn.SiLU(),
             nn.Linear(2 * self.total_c, 2 * self.total_c),
         )
 
-        # Persistent edge update conditioned on [z_ik (d_edge), a_ik (44), b_ik (44), d_ik (44)]
+        # Fused persistent edge update conditioned on [z_ik (d_edge), a_ik (48), b_ik (48), d_ik (48)]
         ang_in = d_edge + 3 * self.total_c
-        self.edge_upd_in = nn.Linear(ang_in, 2 * d_edge)   # gated MLP hidden=64 (2 * 32)
-        self.edge_upd_gate = nn.Linear(ang_in, 2 * d_edge)
+        self.edge_upd_in_gate = nn.Linear(ang_in, 4 * d_edge)  # fused (in: 2*d_edge, gate: 2*d_edge)
         self.edge_upd_out = nn.Linear(2 * d_edge, d_edge)
         nn.init.normal_(self.edge_upd_out.weight, std=0.02)
         nn.init.zeros_(self.edge_upd_out.bias)
 
-        # Triple-statistic edge -> node readout (extensive sum + softmax attn + channel max)
+        # Triple-statistic edge -> node readout (full-rank 128D multiplicative filter + edge correction)
         self.edge_to_val = nn.Linear(d_edge, d_geo, bias=False)
         self.edge_to_logit = nn.Linear(d_edge, 4)  # 4-head edge attention
 
-        # On-site O(N) multipole invariants (bias-free per-order channel mixing -> exact O(3))
-        self.m_U = nn.ModuleList([nn.Linear(c_l, c_l, bias=False) for c_l in self.chans])
-        self.m_V = nn.ModuleList([nn.Linear(c_l, c_l, bias=False) for c_l in self.chans])
+        # Batched on-site O(N) multipole invariants (4 orders x 12 x 12, bias-free -> exact O(3))
+        scale = 1.0 / math.sqrt(float(self.c_l))
+        self.m_U_weight = nn.Parameter(torch.empty(4, self.c_l, self.c_l).uniform_(-scale, scale))
+        self.m_V_weight = nn.Parameter(torch.empty(4, self.c_l, self.c_l).uniform_(-scale, scale))
+
         self.node_fuse = nn.Sequential(
             nn.Linear(3 * d_geo + 2 * self.total_c, d_geo),
             nn.SiLU(),
@@ -1761,17 +1773,6 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.s_out_proj = nn.Linear(d_geo, d_model, bias=False)
         nn.init.normal_(self.s_out_proj.weight, std=0.02)
         self.res_scale = nn.Parameter(torch.full((1,), 0.1))
-
-    def _split_multipole(self, m_flat: Tensor) -> List[Tensor]:
-        """Unpack (..., 236) -> list of 4 tensors (..., 2l+1, C_l)."""
-        out = []
-        off = 0
-        prefix = m_flat.shape[:-1]
-        for m_d, c_l in zip(self.m_dims, self.chans):
-            sz = m_d * c_l
-            out.append(m_flat[..., off : off + sz].view(*prefix, m_d, c_l))
-            off += sz
-        return out
 
     def forward(
         self,
@@ -1786,20 +1787,15 @@ class MultipoleEdgeMixerLayer(nn.Module):
         Args:
             x_tok: (B, S, D) document tokens
             e_state: (B, N, K, d_edge) persistent directed edge state
-            m_state: (B, N, 236) persistent packed O(3)-equivariant multipoles l=1..4
+            m_state: (B, N, 4, 9, 12) persistent batched O(3)-equivariant multipoles l=1..4
             u_state: (B, D) persistent strictly supercell-invariant global equilibration state
-            geo_ctx: (nbr_idx, nbr_mask, rad_feats, Y_14, envelope, safe_id_exp, has_ent_f, ent_count, ent_valid)
-        Returns:
-            delta_tok: (B, S, D)
-            e_next: (B, N, K, d_edge)
-            m_next: (B, N, 236)
-            u_next: (B, D)
+            geo_ctx: (nbr_idx, nbr_mask, rad_feats, Y_pad, envelope, safe_id_exp, has_ent_f, ent_count, ent_valid)
         """
         (
             nbr_idx,
             nbr_mask,
             rad_feats,
-            Y_14,
+            Y_pad,
             envelope,
             safe_id_exp,
             has_ent_f,
@@ -1808,165 +1804,135 @@ class MultipoleEdgeMixerLayer(nn.Module):
         ) = geo_ctx
         B, S, D = x_tok.shape
         N, K = nbr_idx.shape[1], nbr_idx.shape[2]
-        dtype = x_tok.dtype
-        has_ent_f = has_ent_f.to(dtype)
-        ent_count = ent_count.to(dtype)
-        rad_feats = rad_feats.to(dtype)
-        Y_14 = Y_14.to(dtype)
-        envelope = envelope.to(dtype)
-        e_state = e_state.to(dtype)
-        m_state = m_state.to(dtype)
-        u_state = u_state.to(dtype)
+        in_dtype = x_tok.dtype
+        has_ent_f = has_ent_f.to(in_dtype)
+        ent_count = ent_count.to(in_dtype)
 
         # 1. Pool leaf tokens -> entity states (B, N, D) & project to d_geo
-        h_ent = torch.zeros(B, N, D, device=x_tok.device, dtype=dtype)
+        h_ent = torch.zeros(B, N, D, device=x_tok.device, dtype=in_dtype)
         h_ent.scatter_add_(1, safe_id_exp, x_tok * has_ent_f)
         h_ent = h_ent / ent_count
         s = self.s_in_proj(self.in_norm(h_ent))  # (B, N, d_geo)
-        # Align all internal tensors to actual autocast linear dtype (e.g. bf16 under CUDA autocast)
-        op_dtype = s.dtype
-        rad_feats = rad_feats.to(op_dtype)
-        Y_14 = Y_14.to(op_dtype)
-        envelope = envelope.to(op_dtype)
-        e_state = e_state.to(op_dtype)
-        m_state = m_state.to(op_dtype)
-        u_state = u_state.to(op_dtype)
-        dtype = op_dtype
+
+        # Align all internal tensors to actual autocast linear dtype
+        dtype = s.dtype
+        rad_feats = rad_feats.to(dtype)
+        Y_pad = Y_pad.to(dtype)          # (B, N, 4, K, 9)
+        envelope = envelope.to(dtype)    # (B, N, K, 1)
+        e_state = e_state.to(dtype)
+        m_state = m_state.to(dtype)      # (B, N, 4, 9, 12)
+        u_state = u_state.to(dtype)
 
         # 2. Strictly supercell-invariant O(N) Global Equilibration State u: [mean, max, min, pop_std]
-        ev_f = ent_valid.float().unsqueeze(-1)  # (B, N, 1)
-        n_valid = ev_f.sum(dim=1).clamp(min=1.0)  # (B, 1)
-        has_any_ent = (ent_valid.any(dim=1)).float().unsqueeze(-1)  # (B, 1)
+        ev_f = ent_valid.float().unsqueeze(-1)
+        n_valid = ev_f.sum(dim=1).clamp(min=1.0)
+        has_any_ent = ent_valid.any(dim=1).float().unsqueeze(-1)
         s_f = s.float()
-        s_mean = (s_f * ev_f).sum(dim=1) / n_valid  # (B, d_geo)
-        s_var = (((s_f - s_mean.unsqueeze(1)) ** 2) * ev_f).sum(dim=1) / n_valid  # unbiased=False!
+        s_mean = (s_f * ev_f).sum(dim=1) / n_valid
+        s_var = (((s_f - s_mean.unsqueeze(1)) ** 2) * ev_f).sum(dim=1) / n_valid
         s_std = torch.sqrt(s_var + 1e-6) * has_any_ent
         s_max = s_f.masked_fill(~ent_valid.unsqueeze(-1), -1e4).amax(dim=1) * has_any_ent
         s_min = s_f.masked_fill(~ent_valid.unsqueeze(-1), 1e4).amin(dim=1) * has_any_ent
         u_delta = self.u_pool_proj(torch.cat([s_mean, s_max, s_min, s_std], dim=-1).to(dtype))
         u_next = u_state + u_delta * has_any_ent.to(dtype)
 
-        # 3. Pairwise context z_ik (B, N, K, d_edge) conditioned on (e_ik, s_i, s_j, rad, u)
+        # 3. Fused q/k/u/v projection + SINGLE neighbor gather for (s_nbr, s_k_nbr, s_v_nbr)
+        s_q, s_k, s_u, s_v = self.s_to_qkuv(s).chunk(4, dim=-1)
         safe_nbr = nbr_idx.clamp(0, max(0, N - 1)).long()
         flat_nbr = safe_nbr.reshape(B, N * K)
         b_idx = torch.arange(B, device=x_tok.device).unsqueeze(1)
 
+        gather_src = torch.cat([s, s_k, s_v], dim=-1)  # (B, N, d_geo + 2*d_edge)
+        g_nbr = gather_src[b_idx, flat_nbr].view(B, N, K, self.d_geo + 2 * self.d_edge)
+        s_nbr, s_k_nbr, s_v_nbr = torch.split(g_nbr, [self.d_geo, self.d_edge, self.d_edge], dim=-1)
+
+        # 2-layer continuous radial filter: multiplicative FiLM on pair_term + full-rank 128D phi_val
+        phi_all = self.phi_net(rad_feats) * envelope  # (B, N, K, 2*d_edge + d_geo)
+        phi_z_s, phi_z_b, phi_val = torch.split(phi_all, [self.d_edge, self.d_edge, self.d_geo], dim=-1)
+
+        pair_term = s_q.unsqueeze(2) + s_k_nbr + s_u.unsqueeze(2) * s_v_nbr
+        pair_mod = pair_term * (1.0 + phi_z_s) + phi_z_b
         if layer_idx == 0:
-            e_cur = self.rad_to_edge(rad_feats) * envelope
+            # Skip edge_norm on layer 0 so envelope & radial scale are NEVER erased!
+            e_cur = pair_mod * envelope
+            z_ik = e_cur
         else:
             e_cur = e_state
+            z_ik = (self.edge_norm(e_cur) + pair_mod) * envelope
 
-        s_k = self.z_k(s)[b_idx, flat_nbr].view(B, N, K, self.d_edge)
-        s_v = self.z_v(s)[b_idx, flat_nbr].view(B, N, K, self.d_edge)
-        z_ik = (
-            self.edge_norm(e_cur)
-            + self.z_q(s).unsqueeze(2)
-            + s_k
-            + self.z_u(s).unsqueeze(2) * s_v
-            + self.z_rad(rad_feats)
-        )
         u_scale, u_shift = self.u_to_edge_film(self.u_norm(u_next)).chunk(2, dim=-1)
         z_ik = (z_ik * (1.0 + u_scale.view(B, 1, 1, self.d_edge)) + u_shift.view(B, 1, 1, self.d_edge)) * envelope
 
-        # Emission w_dir (44) & transport gate w_trans (44)
-        w_dir, w_trans = self.z_to_w(z_ik).chunk(2, dim=-1)  # each (B, N, K, 44)
-        w_dir_env = w_dir * envelope
-        w_trans_env = w_trans * envelope
+        # 4. ZERO-LOOP Batched l=1..4 Multipole Accumulation, Single Gather, & Exact Pre-EqSatNorm 3/4-body
+        w_dir_flat, w_trans_flat = (self.z_to_w(z_ik) * envelope).chunk(2, dim=-1)  # each (B, N, K, 48)
+        w_dir_nk = w_dir_flat.view(B, N, K, 4, self.c_l)
+        w_trans_nk = w_trans_flat.view(B, N, K, 4, self.c_l)
+        w_dir_4 = w_dir_nk.transpose(2, 3)      # (B, N, 4, K, 12)
+        w_trans_4 = w_trans_nk.transpose(2, 3)  # (B, N, 4, K, 12)
 
-        # Split Y_14 into 4 harmonic slices: [(B, N, K, 3), (5), (7), (9)]
-        Y_slices = torch.split(Y_14, self.m_dims, dim=-1)
-        w_dir_slices = torch.split(w_dir_env, self.chans, dim=-1)
-        w_trans_slices = torch.split(w_trans_env, self.chans, dim=-1)
-        m_prev_slices = self._split_multipole(m_state)
+        # ONE batched cuBLAS GEMM for ALL 4 orders: (B,N,4,9,K) @ (B,N,4,K,12) -> (B,N,4,9,12)
+        msg_dir = torch.matmul(Y_pad.transpose(-2, -1), w_dir_4)
 
-        # 4. SINGLE GATHER of M_prev (skipped at layer 0 since M_prev == 0!)
         has_prev_m = layer_idx > 0
         if has_prev_m:
-            m_nbr_flat = m_state[b_idx, flat_nbr].view(B, N, K, self.flat_m_dim)
-            m_nbr_slices = self._split_multipole(m_nbr_flat)
+            # SINGLE gather of M_prev across all 4 orders: (B, N, K, 4, 9, 12)
+            m_nbr = m_state[b_idx, flat_nbr].view(B, N, K, 4, MULTIPOLE_MAX_M, self.c_l)
+            Y_nk = Y_pad.transpose(2, 3)  # (B, N, K, 4, 9)
+            # Batched neighbor projection c_ik = <M_{j,prev}, Y(u_ik)>_m: (B, N, K, 4, 12)
+            c_nk = torch.matmul(Y_nk.unsqueeze(-2), m_nbr).squeeze(-2)
+            # Free 4-body dihedral/polyhedral twist d_ik = <M_{i,prev}, M_{j,prev}>_m: (B, N, K, 4, 12)
+            d_nk = (m_state.unsqueeze(2) * m_nbr).sum(dim=-2)
+            # Transport accumulation: (B, N, 4, 9, 12)
+            msg_trans = (m_nbr * w_trans_nk.unsqueeze(-2)).sum(dim=2)
+            m_raw = m_state + (msg_dir + msg_trans) * self.inv_sqrt_k
         else:
-            m_nbr_slices = None
+            c_nk = torch.zeros(B, N, K, 4, self.c_l, device=x_tok.device, dtype=dtype)
+            d_nk = torch.zeros(B, N, K, 4, self.c_l, device=x_tok.device, dtype=dtype)
+            m_raw = msg_dir * self.inv_sqrt_k
 
-        a_list, b_list, d_list = [], [], []
-        m_next_flat_parts = []
-        onsite_norms, onsite_dots = [], []
+        # Per-order smooth saturating O(3)-equivariant norm in 1 op: (B, N, 4, 1, 1)
+        m_sq = (m_raw.float() * m_raw.float()).sum(dim=-2).mean(dim=-1, keepdim=True).unsqueeze(-2)
+        gamma = torch.rsqrt(1.0 + m_sq)  # (B, N, 4, 1, 1) fp32
+        m_next = (m_raw.float() * gamma).to(dtype)
 
-        for idx_l in range(4):
-            y_l = Y_slices[idx_l]            # (B, N, K, m_d)
-            wd_l = w_dir_slices[idx_l]       # (B, N, K, C_l)
-            wt_l = w_trans_slices[idx_l]     # (B, N, K, C_l)
-            mp_l = m_prev_slices[idx_l]      # (B, N, m_d, C_l)
-            c_l = self.chans[idx_l]
+        # ONE batched cuBLAS GEMM for ALL 4 orders' exact pre-EqSatNorm leave-one-out a_ik:
+        # (B, N, 4, K, 9) @ (B, N, 4, 9, 12) -> (B, N, 4, K, 12)
+        proj_raw = torch.matmul(Y_pad, m_raw)
+        if has_prev_m:
+            self_term = (w_dir_4 + w_trans_4 * c_nk.transpose(2, 3)) * self.inv_sqrt_k
+        else:
+            self_term = w_dir_4 * self.inv_sqrt_k
+        a_nk = ((proj_raw.float() - self_term.float()) * gamma).to(dtype).transpose(2, 3)  # (B, N, K, 4, 12)
 
-            # Accumulate directional emission: sum_k y_l * wd_l -> (B, N, m_d, C_l)
-            msg_dir = torch.einsum("bnkm,bnkc->bnmc", y_l, wd_l)
+        a_ik = a_nk.reshape(B, N, K, self.total_c) * envelope
+        b_ik = (c_nk * self.order_parity.to(dtype)).reshape(B, N, K, self.total_c) * envelope
+        d_ik = d_nk.reshape(B, N, K, self.total_c) * envelope
 
-            if has_prev_m:
-                mn_l = m_nbr_slices[idx_l]   # (B, N, K, m_d, C_l)
-                # Free scalars off the SAME single gather:
-                #   c_ik,l = <M_{j,prev}, Y_l(u_ik)>_m  -> b_ik,l = (-1)^l * c_ik,l
-                #   d_ik,l = <M_{i,prev}, M_{j,prev}>_m (4-body dihedral/polyhedral twist!)
-                c_l_val = torch.einsum("bnkmc,bnkm->bnkc", mn_l, y_l)
-                d_l_val = torch.einsum("bnmc,bnkmc->bnkc", mp_l, mn_l)
-                msg_trans = torch.einsum("bnkmc,bnkc->bnmc", mn_l, wt_l)
-                m_raw_l = mp_l + (msg_dir + msg_trans) * self.inv_sqrt_k
-            else:
-                c_l_val = torch.zeros(B, N, K, c_l, device=x_tok.device, dtype=dtype)
-                d_l_val = torch.zeros(B, N, K, c_l, device=x_tok.device, dtype=dtype)
-                m_raw_l = msg_dir * self.inv_sqrt_k
-
-            # Per-l smooth saturating O(3)-equivariant norm: gamma_{i,l} = rsqrt(1 + ||M||_F^2 / C_l)
-            m_sq = (m_raw_l.float() * m_raw_l.float()).sum(dim=-2).mean(dim=-1, keepdim=True).unsqueeze(-2)  # (B, N, 1, 1)
-            gamma_l = torch.rsqrt(1.0 + m_sq)  # (B, N, 1, 1) fp32
-            m_next_l = (m_raw_l.float() * gamma_l).to(dtype)
-
-            # Exact pre-EqSatNorm O(1) leave-one-out 3-body scalar a_{ik,l}:
-            # Uses ||Y_l(u_ik)||^2 == 1 to subtract edge k's own contribution BEFORE gamma_l scaling!
-            proj_raw = torch.einsum("bnmc,bnkm->bnkc", m_raw_l, y_l)  # (B, N, K, C_l)
-            self_term = (wd_l + wt_l * c_l_val) * self.inv_sqrt_k if has_prev_m else (wd_l * self.inv_sqrt_k)
-            a_l_val = ((proj_raw.float() - self_term.float()) * gamma_l).to(dtype)
-
-            a_list.append(a_l_val)
-            b_list.append(c_l_val)
-            d_list.append(d_l_val)
-            m_next_flat_parts.append(m_next_l.reshape(B, N, -1))
-
-            # On-site O(N) multipole invariants
-            u_m = self.m_U[idx_l](m_next_l)
-            v_m = self.m_V[idx_l](m_next_l)
-            onsite_norms.append(torch.sqrt((v_m.float() * v_m.float()).sum(dim=-2) + 1e-8).to(dtype))
-            onsite_dots.append((u_m.float() * v_m.float()).sum(dim=-2).to(dtype))
-
-        a_ik = torch.cat(a_list, dim=-1) * envelope                           # (B, N, K, 44)
-        b_ik = torch.cat(b_list, dim=-1) * self.chan_parity.to(dtype) * envelope  # (B, N, K, 44)
-        d_ik = torch.cat(d_list, dim=-1) * envelope                           # (B, N, K, 44)
-        m_next = torch.cat(m_next_flat_parts, dim=-1)                         # (B, N, 236)
-
-        # 5. Persistent edge update (gated MLP hidden=64 on [z_ik, a_ik, b_ik, d_ik])
+        # 5. Fused persistent edge update (1 Linear for in+gate)
         ang_feat = torch.cat([z_ik, a_ik, b_ik, d_ik], dim=-1)
-        e_delta = self.edge_upd_out(F.silu(self.edge_upd_in(ang_feat)) * self.edge_upd_gate(ang_feat))
-        e_next = (e_cur + e_delta) * envelope
+        e_in, e_gate = self.edge_upd_in_gate(ang_feat).chunk(2, dim=-1)
+        e_next = (e_cur + self.edge_upd_out(F.silu(e_in) * e_gate)) * envelope
 
-        # 6. Triple-statistic edge -> node readout (extensive sum + 4-head softmax attn + channel max)
-        e_val = self.edge_to_val(e_next) * envelope  # (B, N, K, d_geo)
-        # (a) Extensive sum (preserves coordination number & bandwidth sum)
-        agg_sum = e_val.sum(dim=2) * self.inv_sqrt_k  # (B, N, d_geo)
-        # (b) Multi-head edge softmax attention
-        logits = self.edge_to_logit(e_next).float().masked_fill(~nbr_mask.unsqueeze(-1), -1e4)  # (B, N, K, 4)
+        # 6. Full-Rank 128D Multiplicative Continuous-Filter + Persistent-Edge Triple-Stat Readout
+        e_val = (s_nbr * phi_val + self.edge_to_val(e_next)) * envelope  # (B, N, K, d_geo=128!)
+        agg_sum = e_val.sum(dim=2) * self.inv_sqrt_k
+        logits = self.edge_to_logit(e_next).float().masked_fill(~nbr_mask.unsqueeze(-1), -1e4)
         alpha = F.softmax(logits, dim=2).to(dtype) * nbr_mask.to(dtype).unsqueeze(-1)
-        e_val_h = e_val.view(B, N, K, 4, self.d_geo // 4)
-        agg_attn = torch.einsum("bnkh,bnkhd->bnhd", alpha, e_val_h).reshape(B, N, self.d_geo)
-        # (c) Channel-wise max (captures shortest/critical bond)
-        has_nbr = nbr_mask.any(dim=2, keepdim=True).to(dtype)  # (B, N, 1)
+        agg_attn = torch.einsum("bnkh,bnkhd->bnhd", alpha, e_val.view(B, N, K, 4, self.d_geo // 4)).reshape(B, N, self.d_geo)
+        has_nbr = nbr_mask.any(dim=2, keepdim=True).to(dtype)
         agg_max = e_val.masked_fill(~nbr_mask.unsqueeze(-1), -1e4).amax(dim=2) * has_nbr
 
-        # Fuse triple-stat edge readout + on-site l=1..4 multipole invariants
-        node_in = torch.cat([agg_sum, agg_attn, agg_max] + onsite_norms + onsite_dots, dim=-1)
+        # ONE batched cuBLAS GEMM for ALL 4 orders' on-site multipole invariants
+        u_m = torch.matmul(m_next, self.m_U_weight.to(dtype))  # (B, N, 4, 9, 12)
+        v_m = torch.matmul(m_next, self.m_V_weight.to(dtype))
+        onsite_norm = torch.sqrt((v_m.float() * v_m.float()).sum(dim=-2) + 1e-8).to(dtype).reshape(B, N, self.total_c)
+        onsite_dot = (u_m.float() * v_m.float()).sum(dim=-2).to(dtype).reshape(B, N, self.total_c)
+
+        node_in = torch.cat([agg_sum, agg_attn, agg_max, onsite_norm, onsite_dot], dim=-1)
         s_delta = self.node_fuse(node_in)
-        # 6. Project entity delta back to document tokens
         dh_ent = self.s_out_proj(self.out_norm(s + s_delta)) * self.res_scale.to(dtype)
 
-        delta_tok = torch.gather(dh_ent.to(x_tok.dtype), 1, safe_id_exp) * has_ent_f
+        delta_tok = torch.gather(dh_ent.to(in_dtype), 1, safe_id_exp) * has_ent_f
         return delta_tok, e_next, m_next, u_next
 
 
