@@ -71,10 +71,12 @@ class ModelConfig:
     #   "pair"       = precomputed 40-dim pairwise geometry + factorized Pair-Value injection
     #   "frame"      = zero-histogram multi-image Periodic Potential + Attention-Weighted Dynamic Directional Moments
     #   "dual_space" = zero-histogram Real-Space Adaptive Frame + Exact Reciprocal Ewald/Yukawa/Bloch + Main-SDPA Pair-Value
+    #   "geo_mixer"  = pure FlashAttention + O(NK) SO(3)-Equivariant Scalar-Vector Geometric Mixer (zero reciprocal space)
     spatial_mode: str = "pair"
     spatial_k_neighbors: int = 24
     spatial_d_edge: int = 64
     spatial_d_geo: int = 128
+    spatial_d_vec: int = 64
     # Native Full-Depth Multi-Query [MASK]_1..[MASK]_K Implicit Ensembling ("Attention-Level TabM", 1=off)
     multi_mask_k: int = 1
     # Document Pairformer (AlphaFold3 启发): 轻量级动态 Pair 表征 (B,S,S,pair_dim) + 外积更新 + 三角乘法
@@ -340,6 +342,29 @@ ARCH_PRESETS = {
             use_spatial_pure_attn=True,
             use_spatial_entity_norm=True,
             spatial_d_edge=64,
+            multi_mask_k=8,
+            decode_head_type="mlp",
+        ),
+        "train": dict(
+            optimizer="muon",
+            muon_lr=5e-4,
+            ema_decay=0.995,
+        ),
+    },
+    # Universal O(NK) SO(3)-Equivariant Scalar-Vector Geometric Mixer + Pure FlashAttention:
+    # Zero reciprocal space, zero `if periodic:`, zero O(NK^2) P_stack, zero manual Pair-Value SDPA.
+    # Sequential inside ModernDocEncoderLayer before Main FlashAttention SDPA (full Muon + all-L [MASK] coupling).
+    "geo_mixer": {
+        "model": dict(
+            **_MODERN_CORE_MODEL,
+            use_attn_res=False,
+            use_spatial=True,
+            spatial_mode="geo_mixer",
+            spatial_k_neighbors=24,
+            spatial_d_geo=128,
+            spatial_d_vec=64,
+            use_spatial_pure_attn=False,
+            use_spatial_entity_norm=False,
             multi_mask_k=8,
             decode_head_type="mlp",
         ),

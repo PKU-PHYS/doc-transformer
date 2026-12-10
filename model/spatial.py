@@ -1325,3 +1325,241 @@ def extract_spatial_dual_from_leaves(
             coords.append([0.0, 0.0, 0.0])
     dual_feats = compute_dual_space_pair_feats(np.asarray(coords, dtype=np.float64), lattice=None)
     return dual_feats, ni, nv, nm, leaf_ent
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Universal O(NK) SO(3)-Equivariant Scalar-Vector Geometric Mixer ("geo_mixer")
+# ═══════════════════════════════════════════════════════════════════════════════
+# 100% domain-agnostic, zero reciprocal space, zero `if periodic:` branches,
+# zero O(NK^2) pair-angle tensors, 100% native FlashAttention compatible.
+#
+# Takes universal (nbr_idx, nbr_vec, nbr_mask) for any 2D/3D point cloud,
+# molecule, rigid body, or periodic crystal:
+#   1. GeoRadialBasisEncoder computes ONCE before layer 0:
+#        - Absolute log-distance RBFs (preserves uniform strain/volume/band-gap deformation)
+#        - Robust top-4 relative-distance RBFs (scale-invariant across arbitrary JSON units)
+#        - C^1 smooth adaptive cutoff envelope (zero hardcoded Angstrom cutoffs)
+#   2. EquivariantGeoMixerLayer lives INSIDE ModernDocEncoderLayer (sequentially before
+#      Main FlashAttention SDPA), so:
+#        - All 2D projections automatically receive Muon optimization
+#        - Main SDPA + [MASK] read all L layers of updated equivariant geometry via FlashAttention
+#        - Multiplicative continuous-filter gating + extensive unnormalized radial sum
+#          preserves coordination numbers and bandwidth sums
+#        - Persistent O(3)-equivariant l=1 vector stream yields element-aware 3-body bond
+#          angles and 4-body dihedrals in O(NK) time with smooth saturating equivariant norm.
+
+GEO_MIXER_RAD_DIM = 20
+
+
+class GeoRadialBasisEncoder(nn.Module):
+    """Precomputes universal continuous radial basis + unit directions + smooth envelope ONCE."""
+
+    def __init__(self, n_abs_rbf: int = 8, n_rel_rbf: int = 8):
+        super().__init__()
+        self.n_abs_rbf = n_abs_rbf
+        self.n_rel_rbf = n_rel_rbf
+        self.out_dim = n_abs_rbf + n_rel_rbf + 4
+        # Absolute log1p(r) centers spanning ~0.5 to ~13+ physical units
+        self.abs_centers = nn.Parameter(torch.linspace(0.4, 2.6, n_abs_rbf))
+        self.abs_log_widths = nn.Parameter(torch.full((n_abs_rbf,), math.log(0.35)))
+        # Scale-invariant relative r / d_ref centers spanning ~0.7x to ~3.2x local bond length
+        self.rel_centers = nn.Parameter(torch.linspace(0.7, 3.2, n_rel_rbf))
+        self.rel_log_widths = nn.Parameter(torch.full((n_rel_rbf,), math.log(0.40)))
+
+    def forward(
+        self,
+        nbr_vec: Tensor,
+        nbr_mask: Tensor,
+        target_dtype: torch.dtype,
+    ) -> Tuple[Tensor, Tensor, Tensor]:
+        """
+        Args:
+            nbr_vec: (B, N, K, 3) relative displacement vectors
+            nbr_mask: (B, N, K) bool valid neighbor mask
+        Returns:
+            rad_feats: (B, N, K, 20) in target_dtype
+            unit_dir: (B, N, K, 3) in target_dtype
+            envelope: (B, N, K, 1) in target_dtype
+        """
+        v = nbr_vec.float()
+        m_f = nbr_mask.float()  # (B, N, K)
+        dist = torch.linalg.norm(v, dim=-1).clamp(min=1e-6)  # (B, N, K)
+        unit_dir = (v / dist.unsqueeze(-1)) * m_f.unsqueeze(-1)  # (B, N, K, 3)
+
+        # Robust local reference scale: mean of top-m smallest valid neighbor distances (m <= 4)
+        # Immune to single short-bond (e.g., O-H / C-H) outliers while strictly O(3)-invariant.
+        K = dist.size(-1)
+        m_top = min(4, max(1, K))
+        dist_for_min = dist.masked_fill(~nbr_mask, 1e6)
+        top_vals, _ = torch.topk(dist_for_min, k=m_top, dim=-1, largest=False)
+        top_valid = top_vals < 5e5
+        top_cnt = top_valid.float().sum(dim=-1, keepdim=True).clamp(min=1.0)
+        d_ref = (top_vals * top_valid.float()).sum(dim=-1, keepdim=True) / top_cnt  # (B, N, 1)
+        d_ref = d_ref.clamp(min=1e-3)
+
+        # Smooth C^1 cosine envelope anchored to each entity's adaptive K-th neighbor radius
+        dist_for_max = dist.masked_fill(~nbr_mask, 0.0)
+        r_max = dist_for_max.amax(dim=-1, keepdim=True).clamp(min=1e-3) * 1.05  # (B, N, 1)
+        u_env = (dist / r_max).clamp(0.0, 1.0)
+        envelope = (0.5 * (1.0 + torch.cos(math.pi * u_env))) * m_f  # (B, N, K)
+
+        log_r = torch.log1p(dist)  # (B, N, K)
+        rel_r = (dist / d_ref).clamp(max=20.0)  # (B, N, K)
+
+        abs_w = torch.exp(self.abs_log_widths.float().clamp(-2.5, 2.0)).view(1, 1, 1, -1)
+        rel_w = torch.exp(self.rel_log_widths.float().clamp(-2.5, 2.0)).view(1, 1, 1, -1)
+
+        rbf_abs = torch.exp(
+            -0.5 * ((log_r.unsqueeze(-1) - self.abs_centers.float().view(1, 1, 1, -1)) / abs_w) ** 2
+        )
+        rbf_rel = torch.exp(
+            -0.5 * ((rel_r.unsqueeze(-1) - self.rel_centers.float().view(1, 1, 1, -1)) / rel_w) ** 2
+        )
+
+        scalars = torch.stack(
+            [
+                envelope,
+                1.0 / (1.0 + dist),
+                1.0 / (1.0 + rel_r),
+                log_r * envelope,
+            ],
+            dim=-1,
+        )  # (B, N, K, 4)
+
+        rad_feats = torch.cat([rbf_abs, rbf_rel, scalars], dim=-1) * m_f.unsqueeze(-1)
+        return (
+            rad_feats.to(target_dtype),
+            unit_dir.to(target_dtype),
+            envelope.unsqueeze(-1).to(target_dtype),
+        )
+
+
+class EquivariantGeoMixerLayer(nn.Module):
+    """
+    Lightweight O(NK) SO(3)/O(3)-Equivariant Scalar-Vector Geometric Mixer (PaiNN-inspired).
+    Designed to sit directly inside ModernDocEncoderLayer sequentially BEFORE Main FlashAttention SDPA.
+
+    Properties:
+      - Exact O(3) equivariance (rotations + reflections + translations) and supercell invariance.
+      - Absolute + relative radial filters (preserves uniform strain/volume & non-periodic scaling).
+      - Multiplicative continuous-filter gating + unnormalized extensive envelope sum (no softmax erasure).
+      - Persistent l=1 equivariant vector channel yields element-aware 3-body angles & 4-body dihedrals in O(NK).
+      - Smooth saturating equivariant normalization: exact zero stays zero on centrosymmetric sites.
+    """
+
+    def __init__(
+        self,
+        d_model: int,
+        d_geo: int = 128,
+        d_vec: int = 64,
+        rad_dim: int = GEO_MIXER_RAD_DIM,
+        k_ref: float = 8.0,
+    ):
+        super().__init__()
+        self.d_model = d_model
+        self.d_geo = d_geo
+        self.d_vec = d_vec
+        self.inv_sqrt_k = 1.0 / math.sqrt(float(k_ref))
+
+        self.in_norm = _SpatialRMSNorm(d_model)
+        self.s_in_proj = nn.Linear(d_model, d_geo, bias=False)
+
+        # Continuous radial filter network -> (phi_s: d_geo, phi_vu: d_vec, phi_vv: d_vec)
+        self.phi_net = nn.Sequential(
+            nn.Linear(rad_dim, d_geo),
+            nn.SiLU(),
+            nn.Linear(d_geo, d_geo + 2 * d_vec),
+        )
+        self.s_to_v = nn.Linear(d_geo, d_vec, bias=False)
+
+        # Bias-free channel mixing on the 3D vector stream preserves exact O(3) equivariance
+        self.v_U = nn.Linear(d_vec, d_vec, bias=False)
+        self.v_V = nn.Linear(d_vec, d_vec, bias=False)
+
+        # Scalar-vector update gate MLP
+        self.upd_mlp = nn.Sequential(
+            nn.Linear(d_geo + d_vec, d_geo),
+            nn.SiLU(),
+            nn.Linear(d_geo, d_geo + d_geo + d_vec),
+        )
+        self.vv_to_s = nn.Linear(d_vec, d_geo, bias=False)
+
+        self.out_norm = _SpatialRMSNorm(d_geo)
+        self.s_out_proj = nn.Linear(d_geo, d_model, bias=False)
+        nn.init.normal_(self.s_out_proj.weight, std=0.02)
+        # Soft learnable residual scale: gentle initial perturbation + full step-0 gradients to all weights
+        self.res_scale = nn.Parameter(torch.full((1,), 0.1))
+
+    def forward(
+        self,
+        x_tok: Tensor,
+        v_eq: Tensor,
+        geo_ctx: Tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, Tensor],
+    ) -> Tuple[Tensor, Tensor]:
+        """
+        Args:
+            x_tok: (B, S, D) document leaf representations (without register prefix)
+            v_eq: (B, N, 3, d_vec) persistent O(3)-equivariant vector state
+            geo_ctx: (nbr_idx, rad_feats, unit_dir, envelope, safe_id_exp, has_ent_f, ent_count)
+        Returns:
+            delta_tok: (B, S, D) geometric update to add to x_tok before Main SDPA
+            v_eq_next: (B, N, 3, d_vec) updated equivariant vector state
+        """
+        nbr_idx, rad_feats, unit_dir, envelope, safe_id_exp, has_ent_f, ent_count = geo_ctx
+        B, S, D = x_tok.shape
+        N, K = nbr_idx.shape[1], nbr_idx.shape[2]
+        dtype = x_tok.dtype
+
+        # 1. Pool leaf tokens -> entity states (B, N, D)
+        h_ent = torch.zeros(B, N, D, device=x_tok.device, dtype=dtype)
+        h_ent.scatter_add_(1, safe_id_exp, x_tok * has_ent_f)
+        h_ent = h_ent / ent_count  # (B, N, D)
+
+        s = self.s_in_proj(self.in_norm(h_ent))  # (B, N, d_geo)
+        s_v = self.s_to_v(s)  # (B, N, d_vec)
+
+        # 2. Continuous radial filters masked by C^1 smooth envelope (envelope == 0 on invalid nbrs)
+        phi = self.phi_net(rad_feats) * envelope  # (B, N, K, d_geo + 2*d_vec)
+        phi_s, phi_vu, phi_vv = torch.split(phi, [self.d_geo, self.d_vec, self.d_vec], dim=-1)
+
+        # 3. Gather neighbor scalar & vector states via nbr_idx (B, N, K)
+        safe_nbr = nbr_idx.clamp(0, max(0, N - 1)).long()
+        flat_nbr = safe_nbr.reshape(B, N * K)
+        b_idx = torch.arange(B, device=x_tok.device).unsqueeze(1)  # (B, 1)
+
+        s_nbr = s[b_idx, flat_nbr].view(B, N, K, self.d_geo)
+        sv_nbr = s_v[b_idx, flat_nbr].view(B, N, K, self.d_vec)
+        v_nbr = v_eq[b_idx, flat_nbr].view(B, N, K, 3, self.d_vec)
+
+        # 4. O(NK) Message Step: multiplicative continuous-filter + extensive envelope sum
+        ds = (s_nbr * phi_s).sum(dim=2) * self.inv_sqrt_k  # (B, N, d_geo)
+        vec_dir_msg = (sv_nbr * phi_vu).unsqueeze(-2) * unit_dir.unsqueeze(-1)  # (B, N, K, 3, d_vec)
+        vec_trans_msg = v_nbr * phi_vv.unsqueeze(-2)  # (B, N, K, 3, d_vec)
+        dv = (vec_dir_msg + vec_trans_msg).sum(dim=2) * self.inv_sqrt_k  # (B, N, 3, d_vec)
+
+        s_cur = s + ds
+        v_cur = v_eq + dv
+
+        # 5. O(N) PaiNN Update Step: element-aware scalar <-> vector inner-product coupling
+        U_v = self.v_U(v_cur)  # (B, N, 3, d_vec)
+        V_v = self.v_V(v_cur)  # (B, N, 3, d_vec)
+        vv_dot = (U_v.float() * V_v.float()).sum(dim=-2).to(dtype)  # (B, N, d_vec)
+        v_norm = torch.sqrt((V_v.float() * V_v.float()).sum(dim=-2) + 1e-8).to(dtype)  # (B, N, d_vec)
+
+        a_ss, a_sv, a_vv = torch.split(
+            self.upd_mlp(torch.cat([s_cur, v_norm], dim=-1)),
+            [self.d_geo, self.d_geo, self.d_vec],
+            dim=-1,
+        )
+        s_next = s_cur + a_ss + a_sv * self.vv_to_s(vv_dot)
+        v_raw = v_cur + a_vv.unsqueeze(-2) * U_v  # (B, N, 3, d_vec)
+
+        # Smooth saturating O(3)-equivariant norm: zero stays exact zero, large norms bound to ~1
+        v_sq_mean = (v_raw.float() * v_raw.float()).sum(dim=-2).mean(dim=-1, keepdim=True).unsqueeze(-2)  # (B, N, 1, 1)
+        v_eq_next = (v_raw.float() * torch.rsqrt(1.0 + v_sq_mean)).to(dtype)
+
+        # 6. Project entity delta back to document tokens
+        dh_ent = self.s_out_proj(self.out_norm(s_next)) * self.res_scale.to(dtype)  # (B, N, D)
+        delta_tok = torch.gather(dh_ent, 1, safe_id_exp) * has_ent_f  # (B, S, D)
+        return delta_tok, v_eq_next
+

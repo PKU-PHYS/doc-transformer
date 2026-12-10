@@ -5,7 +5,14 @@ import torch.nn.functional as F
 from typing import Dict, Optional, List, Tuple
 from torch import Tensor
 from config import ModelConfig
-from .spatial import SpatialGeometryEncoder, PeriodicFrameSpatialAttention, DUAL_PAIR_DIM
+from .spatial import (
+    SpatialGeometryEncoder,
+    PeriodicFrameSpatialAttention,
+    DUAL_PAIR_DIM,
+    GEO_MIXER_RAD_DIM,
+    GeoRadialBasisEncoder,
+    EquivariantGeoMixerLayer,
+)
 
 
 class RMSNorm(nn.Module):
@@ -245,6 +252,9 @@ class ModernDocEncoderLayer(nn.Module):
         use_value_residual: bool = False,
         spatial_pv_dim: int = 0,
         spatial_pv_entity_norm: bool = False,
+        use_geo_mixer: bool = False,
+        geo_d_geo: int = 128,
+        geo_d_vec: int = 64,
         layer_idx: int = 0,
         drop_path: float = 0.0,
     ):
@@ -311,6 +321,18 @@ class ModernDocEncoderLayer(nn.Module):
             self.spatial_pv_proj = None
             self.spatial_pv_entity_norm = False
             self.spatial_pv_tau = None
+
+        if use_geo_mixer:
+            self.geo_mixer = EquivariantGeoMixerLayer(
+                d_model=d_model,
+                d_geo=geo_d_geo,
+                d_vec=geo_d_vec,
+                rad_dim=GEO_MIXER_RAD_DIM,
+            )
+            self.drop_path_geo = DropPath(drop_path)
+        else:
+            self.geo_mixer = None
+            self.drop_path_geo = None
 
         self.proj = nn.Linear(d_model, d_model, bias=False)
         self.resid_dropout = nn.Dropout(dropout)
@@ -649,6 +671,9 @@ class GlobalTransformer(nn.Module):
                     use_value_residual=config.use_value_residual,
                     spatial_pv_dim=config.spatial_d_edge if self.use_spatial_pure_attn else 0,
                     spatial_pv_entity_norm=config.use_spatial_entity_norm,
+                    use_geo_mixer=(self.use_spatial and self.spatial_mode == "geo_mixer"),
+                    geo_d_geo=config.spatial_d_geo,
+                    geo_d_vec=config.spatial_d_vec,
                     layer_idx=i,
                     drop_path=dpr[i],
                 )
@@ -689,8 +714,15 @@ class GlobalTransformer(nn.Module):
             else:
                 self.mhc_routers = None
                 self.mhc_readout_logits = None
-            if self.use_spatial and self.spatial_mode == "frame":
+            if self.use_spatial and self.spatial_mode == "geo_mixer":
                 self.spatial_encoder = None
+                self.frame_spatial_layers = None
+                self.geo_radial_encoder = GeoRadialBasisEncoder()
+                self.geo_d_vec = config.spatial_d_vec
+            elif self.use_spatial and self.spatial_mode == "frame":
+                self.spatial_encoder = None
+                self.geo_radial_encoder = None
+                self.geo_d_vec = 0
                 self.frame_spatial_layers = nn.ModuleList([
                     PeriodicFrameSpatialAttention(
                         d_model=config.d_model,
@@ -700,6 +732,8 @@ class GlobalTransformer(nn.Module):
                     for _ in range(config.n_layers)
                 ])
             elif self.use_spatial and self.spatial_mode == "dual_space":
+                self.geo_radial_encoder = None
+                self.geo_d_vec = 0
                 self.spatial_encoder = SpatialGeometryEncoder(
                     d_model=config.d_model,
                     n_layers=config.n_layers,
@@ -721,6 +755,8 @@ class GlobalTransformer(nn.Module):
                 ])
             elif self.use_spatial:
                 self.frame_spatial_layers = None
+                self.geo_radial_encoder = None
+                self.geo_d_vec = 0
                 self.spatial_encoder = SpatialGeometryEncoder(
                     d_model=config.d_model,
                     n_layers=config.n_layers,
@@ -734,6 +770,8 @@ class GlobalTransformer(nn.Module):
             else:
                 self.spatial_encoder = None
                 self.frame_spatial_layers = None
+                self.geo_radial_encoder = None
+                self.geo_d_vec = 0
             self.out_norm = RMSNorm(config.d_model)
         else:
             self.emb_norm = nn.LayerNorm(config.d_model)
@@ -884,6 +922,47 @@ class GlobalTransformer(nn.Module):
 
             use_layer_spatial_branch = use_sidecar_mp or (sp_frame_ctx is not None)
 
+            # Universal O(NK) SO(3)-equivariant scalar-vector geometric mixer context (computed ONCE)
+            geo_ctx = None
+            v_eq = None
+            if (
+                self.geo_radial_encoder is not None
+                and has_bias
+                and "spatial_nbr_idx" in bias_indices
+                and "spatial_nbr_vec" in bias_indices
+                and "spatial_nbr_mask" in bias_indices
+                and "leaf_entity_id" in bias_indices
+            ):
+                nbr_idx_g = bias_indices["spatial_nbr_idx"]
+                N_g = nbr_idx_g.size(1)
+                if N_g > 0:
+                    leaf_ent_g = bias_indices["leaf_entity_id"]
+                    has_ent_g = (leaf_ent_g >= 0) & (leaf_ent_g < N_g)
+                    if has_ent_g.any():
+                        rad_feats_g, unit_dir_g, env_g = self.geo_radial_encoder(
+                            bias_indices["spatial_nbr_vec"],
+                            bias_indices["spatial_nbr_mask"],
+                            target_dtype=x.dtype,
+                        )
+                        safe_id_g = leaf_ent_g.clamp(0, N_g - 1).long()
+                        safe_id_exp_g = safe_id_g.unsqueeze(-1).expand(B, S, x.size(-1))
+                        has_ent_f_g = has_ent_g.unsqueeze(-1).to(x.dtype)
+                        ent_count_g = torch.zeros(B, N_g, 1, device=x.device, dtype=x.dtype)
+                        ent_count_g.scatter_add_(1, safe_id_g.unsqueeze(-1), has_ent_f_g)
+                        ent_count_g = ent_count_g.clamp(min=1.0)
+                        geo_ctx = (
+                            nbr_idx_g,
+                            rad_feats_g,
+                            unit_dir_g,
+                            env_g,
+                            safe_id_exp_g,
+                            has_ent_f_g,
+                            ent_count_g,
+                        )
+                        v_eq = torch.zeros(
+                            B, N_g, 3, self.geo_d_vec, device=x.device, dtype=x.dtype
+                        )
+
             z = None
             layer_masks: Optional[List[Optional[Tensor]]] = None
             if self.use_pairformer:
@@ -982,7 +1061,18 @@ class GlobalTransformer(nn.Module):
                     lmask = _get_layer_mask(i)
                     s_attn = 2 * i
                     h_attn = _ar_read(s_attn)
-                    v_attn, v_raw = layer.attn_sublayer(h_attn, attn_mask=lmask, v0=v0, spatial_ctx=sp_pure_ctx)
+                    if geo_ctx is not None and layer.geo_mixer is not None:
+                        delta_geo, v_eq = layer.geo_mixer(h_attn[:, R:, :], v_eq, geo_ctx)
+                        delta_geo = layer.drop_path_geo(delta_geo)
+                        if R > 0:
+                            delta_geo = F.pad(delta_geo, (0, 0, R, 0), value=0.0)
+                        h_attn_in = h_attn + delta_geo
+                    else:
+                        delta_geo = None
+                        h_attn_in = h_attn
+                    v_attn, v_raw = layer.attn_sublayer(h_attn_in, attn_mask=lmask, v0=v0, spatial_ctx=sp_pure_ctx)
+                    if delta_geo is not None:
+                        v_attn = v_attn + delta_geo
                     if use_layer_spatial_branch:
                         v_attn = v_attn + _apply_spatial_mp(i, h_attn)
                     if i == 0:
@@ -1018,6 +1108,13 @@ class GlobalTransformer(nn.Module):
                 out = x
                 for i, layer in enumerate(self.layers):
                     lmask = _get_layer_mask(i)
+                    if geo_ctx is not None and layer.geo_mixer is not None:
+                        delta_geo, v_eq = layer.geo_mixer(out[:, R:, :], v_eq, geo_ctx)
+                        delta_geo = layer.drop_path_geo(delta_geo)
+                        if R > 0:
+                            out = torch.cat([out[:, :R, :], out[:, R:, :] + delta_geo], dim=1)
+                        else:
+                            out = out + delta_geo
                     attn_out, v_raw = layer.attn_sublayer(out, attn_mask=lmask, v0=v0, spatial_ctx=sp_pure_ctx)
                     if use_layer_spatial_branch:
                         attn_out = attn_out + _apply_spatial_mp(i, out)

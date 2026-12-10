@@ -215,6 +215,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         4) flow finite gradients to spatial_pv_proj, edge_to_bias, mask_query_offsets, multi_mask_w.
         """
         import math
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -325,6 +326,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         """Unified pure-Transformer architecture: conditional entity-normalized Pair-Value
         injection + Residual SwiGLU Multi-Query [MASK]_K readout (for heavy-tailed targets)."""
         import math
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -393,6 +395,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
     def test_dynamic_entity_edge_coevolution_and_invariance(self):
         """Layer-wise dynamic entity-edge co-evolution updates (B, N, N, d_edge) across
         depth while preserving exact O(3)/supercell invariance and batch padding invariance."""
+        import math
         import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
@@ -475,6 +478,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         2. Exact O(3) rotation + translation invariance on non-periodic 3D JSON
         3. Exact PBC supercell + variable-N batch padding invariance on crystals
         4. Non-zero gradients across sigma_proj, rad_bias, val_geo, qkv, out_proj."""
+        import math
         import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
@@ -617,6 +621,7 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         5) bypass cleanly on non-spatial JSON.
         """
         import math
+        import math
         from pymatgen.core import Lattice, Structure
         from data.matbench.dataset import MatbenchDataset
         from data.matbench.loader import structure_to_json
@@ -722,6 +727,132 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             p2 = model.predict_masked_numbers(model(bl2, pm2, bias_indices=bi2), [(0, next(iter(bm2[0].keys())))])
         self.assertTrue(torch.allclose(p1, p2, rtol=5e-3, atol=1e-2), f"Supercell+O(3) mismatch: {p1.item()} vs {p2.item()}")
 
+        bl_p, bm_p, pm_p, bi_p = collate_fn([ds_pair[0], ds_pair[1]], max_tokens=256)
+        bl_s, bm_s, pm_s, bi_s = collate_fn([ds_pair[1]], max_tokens=256)
+        with torch.no_grad():
+            pp = model.predict_masked_numbers(model(bl_p, pm_p, bias_indices=bi_p), [(1, next(iter(bm_p[1].keys())))])
+            ps = model.predict_masked_numbers(model(bl_s, pm_s, bias_indices=bi_s), [(0, next(iter(bm_s[0].keys())))])
+        self.assertTrue(torch.allclose(pp, ps, atol=1e-4), f"Padding mismatch: {pp.item()} vs {ps.item()}")
+
+        # Non-spatial JSON clean bypass
+        ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
+        ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
+        ns_bias = compute_single_structural_bias(ns_leaves)
+        bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
+        with torch.no_grad():
+            out_n = model(bl_n, pm_n, bias_indices=bi_n)
+        self.assertTrue(torch.isfinite(out_n).all())
+
+    def test_geo_mixer_o3_supercell_strain_and_muon_routing(self):
+        """Universal O(NK) SO(3)-equivariant geo_mixer: exact O(3) rotation+reflection+supercell
+        invariance, uniform strain sensitivity (no d_min scale cancellation), native FlashAttention
+        (spatial_pv_proj=None), non-spatial bypass, step-0 gradients, and Muon routing."""
+        import math
+        from pymatgen.core import Lattice, Structure
+        from data.matbench.dataset import MatbenchDataset
+        from data.matbench.loader import structure_to_json
+        from data.base import collate_fn
+
+        # Asymmetric polar BaTiO3 (tests non-zero l=1 vectors & 3-body angles)
+        base = Structure(
+            Lattice.tetragonal(4.0, 4.15),
+            ["Ba", "Ti", "O", "O", "O"],
+            [[0, 0, 0], [0.5, 0.5, 0.53], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+        )
+        # Apply improper O(3) rotation+reflection + translation + 2x1x1 supercell
+        ang = 0.91
+        R = np.array([
+            [math.cos(ang), -math.sin(ang), 0.0],
+            [math.sin(ang),  math.cos(ang), 0.0],
+            [0.0, 0.0, -1.0],
+        ], dtype=np.float64)
+        sup = base.copy()
+        sup.make_supercell([2, 1, 1])
+        sup_o3 = Structure(
+            Lattice(sup.lattice.matrix @ R.T),
+            [s.specie for s in sup],
+            sup.frac_coords,
+        )
+        # Uniform 10% lattice expansion (must produce a DIFFERENT prediction unlike scale-cancelling frame!)
+        expanded = Structure(
+            Lattice(base.lattice.matrix * 1.10),
+            [s.specie for s in base],
+            base.frac_coords,
+        )
+
+        opts = dict(add_composition=True, drop_coords=True, add_spatial_sites=True)
+        d1 = structure_to_json(base, target_val=1.5, **opts)
+        d2 = structure_to_json(sup_o3, target_val=1.5, **opts)
+        d_exp = structure_to_json(expanded, target_val=1.5, **opts)
+        s_small = Structure(Lattice.cubic(3.5), ["Fe", "Fe"], [[0, 0, 0], [0.5, 0.5, 0.5]])
+        d_small = structure_to_json(s_small, target_val=0.8, **opts)
+
+        ds1 = MatbenchDataset([d1], max_tokens=256)
+        ds2 = MatbenchDataset([d2], max_tokens=256)
+        ds_exp = MatbenchDataset([d_exp], max_tokens=256)
+        ds_pair = MatbenchDataset([d1, d_small], max_tokens=256)
+
+        torch.manual_seed(23)
+        mcfg, _ = get_configs("small", arch="geo_mixer")
+        self.assertEqual(mcfg.spatial_mode, "geo_mixer")
+        self.assertFalse(mcfg.use_spatial_pure_attn)
+        mcfg.frozen_lm_dim = 16
+        mcfg.d_model = 32
+        mcfg.n_layers = 2
+        mcfg.n_heads = 4
+        mcfg.d_ff = 64
+        mcfg.dropout = 0.0
+        mcfg.spatial_d_geo = 24
+        mcfg.spatial_d_vec = 16
+        mcfg.multi_mask_k = 4
+
+        lm = _DummyFrozenLM(16)
+        model = DocumentTransformer(mcfg, lm)
+        model.set_target_scaler(1.0, 1.0)
+        # Must use native FlashAttention (no spatial_pv_proj) and single embedded geo_mixer
+        self.assertIsNone(model.transformer.spatial_encoder)
+        self.assertIsNone(model.transformer.frame_spatial_layers)
+        self.assertIsNone(model.transformer.layers[0].spatial_pv_proj)
+        self.assertIsNotNone(model.transformer.layers[0].geo_mixer)
+        self.assertIsNotNone(model.transformer.geo_radial_encoder)
+
+        # Verify all 2D geo_mixer weights sit under transformer.layers.* (Muon-routed!)
+        geo_2d = [n for n, p in model.named_parameters() if "geo_mixer" in n and p.ndim == 2]
+        self.assertGreater(len(geo_2d), 8)
+        for n in geo_2d:
+            self.assertTrue(n.startswith("transformer.layers."), f"Not Muon-routed: {n}")
+
+        # Step-0 gradients must reach radial basis AND scalar/vector mixer branches
+        bl1, bm1, pm1, bi1 = collate_fn([ds1[0]], max_tokens=256)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        for _ in range(2):
+            opt.zero_grad()
+            out = model(bl1, pm1, bias_indices=bi1)
+            loss = model.compute_loss(out, bl1, bm1)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            opt.step()
+
+        self.assertGreater(model.transformer.geo_radial_encoder.abs_centers.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.geo_radial_encoder.rel_centers.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].geo_mixer.v_U.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].geo_mixer.v_V.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].geo_mixer.phi_net[0].weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[1].geo_mixer.s_out_proj.weight.grad.abs().sum().item(), 0.0)
+
+        model.eval()
+        bl2, bm2, pm2, bi2 = collate_fn([ds2[0]], max_tokens=256)
+        ble, bme, pme, bie = collate_fn([ds_exp[0]], max_tokens=256)
+        with torch.no_grad():
+            p1 = model.predict_masked_numbers(model(bl1, pm1, bias_indices=bi1), [(0, next(iter(bm1[0].keys())))])
+            p2 = model.predict_masked_numbers(model(bl2, pm2, bias_indices=bi2), [(0, next(iter(bm2[0].keys())))])
+            pe = model.predict_masked_numbers(model(ble, pme, bias_indices=bie), [(0, next(iter(bme[0].keys())))])
+        # Exact O(3) + 2x1x1 supercell invariance
+        self.assertTrue(torch.allclose(p1, p2, rtol=1e-3, atol=2e-3), f"O(3)+Supercell mismatch: {p1.item()} vs {p2.item()}")
+        # Uniform strain sensitivity (absolute bond length preserved!)
+        self.assertGreater(abs(p1.item() - pe.item()), 1e-5, f"Uniform strain ignored: {p1.item()} vs {pe.item()}")
+
+        # Batch padding invariance
         bl_p, bm_p, pm_p, bi_p = collate_fn([ds_pair[0], ds_pair[1]], max_tokens=256)
         bl_s, bm_s, pm_s, bi_s = collate_fn([ds_pair[1]], max_tokens=256)
         with torch.no_grad():

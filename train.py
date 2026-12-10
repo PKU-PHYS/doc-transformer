@@ -429,7 +429,9 @@ def train_stage(
         ):
             no_decay_params.append(p)
         elif use_muon and p.ndim == 2 and (
-            name.startswith("transformer.layers.") or name.startswith("transformer.encoder.")
+            name.startswith("transformer.layers.")
+            or name.startswith("transformer.encoder.")
+            or name.startswith("transformer.frame_spatial_layers.")
         ):
             muon_params.append(p)
         else:
@@ -958,7 +960,7 @@ def main():
     parser.add_argument("--use-spatial-dynamic-edge", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable layer-wise dynamic entity-edge co-evolution (updates N x N edge states every 2 layers)")
-    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame", "dual_space"],
+    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame", "dual_space", "geo_mixer"],
                         help="Spatial geometry attention mode: pair (40-dim pairwise), frame (zero-histogram multi-image periodic potential), or dual_space (real-space adaptive frame + exact reciprocal Ewald/Yukawa/Bloch + main-SDPA Pair-Value)")
     parser.add_argument("--spatial-k-neighbors", type=int, default=None,
                         help="Number of nearest spatial/periodic neighbors K in spatial-mode=frame (default 24)")
