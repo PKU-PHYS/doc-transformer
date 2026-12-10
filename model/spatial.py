@@ -1846,24 +1846,25 @@ class MultipoleEdgeMixerLayer(nn.Module):
         g_nbr = gather_src[b_idx, flat_nbr].view(B, N, K, self.d_geo + 2 * self.d_edge)
         s_nbr, s_k_nbr, s_v_nbr = torch.split(g_nbr, [self.d_geo, self.d_edge, self.d_edge], dim=-1)
 
-        # 2-layer continuous radial filter: multiplicative FiLM on pair_term + full-rank 128D phi_val
-        phi_all = self.phi_net(rad_feats) * envelope  # (B, N, K, 2*d_edge + d_geo)
+        # 2-layer continuous radial filter (un-enveloped here; smooth envelope applied ONCE at aggregation!)
+        nbr_mask_f = nbr_mask.to(dtype).unsqueeze(-1)  # (B, N, K, 1) exact 0/1 mask for invalid edges
+        phi_all = self.phi_net(rad_feats) * nbr_mask_f  # (B, N, K, 2*d_edge + d_geo)
         phi_z_s, phi_z_b, phi_val = torch.split(phi_all, [self.d_edge, self.d_edge, self.d_geo], dim=-1)
 
         pair_term = s_q.unsqueeze(2) + s_k_nbr + s_u.unsqueeze(2) * s_v_nbr
-        pair_mod = pair_term * (1.0 + phi_z_s) + phi_z_b
+        pair_mod = (pair_term * (1.0 + phi_z_s) + phi_z_b) * nbr_mask_f
         if layer_idx == 0:
-            # Skip edge_norm on layer 0 so envelope & radial scale are NEVER erased!
-            e_cur = pair_mod * envelope
+            e_cur = pair_mod
             z_ik = e_cur
         else:
             e_cur = e_state
-            z_ik = (self.edge_norm(e_cur) + pair_mod) * envelope
+            z_ik = (self.edge_norm(e_cur) + pair_mod) * nbr_mask_f
 
         u_scale, u_shift = self.u_to_edge_film(self.u_norm(u_next)).chunk(2, dim=-1)
-        z_ik = (z_ik * (1.0 + u_scale.view(B, 1, 1, self.d_edge)) + u_shift.view(B, 1, 1, self.d_edge)) * envelope
+        z_ik = (z_ik * (1.0 + u_scale.view(B, 1, 1, self.d_edge)) + u_shift.view(B, 1, 1, self.d_edge)) * nbr_mask_f
 
         # 4. ZERO-LOOP Batched l=1..4 Multipole Accumulation, Single Gather, & Exact Pre-EqSatNorm 3/4-body
+        # Smooth C^1 envelope applied EXACTLY ONCE here for multipole summation
         w_dir_flat, w_trans_flat = (self.z_to_w(z_ik) * envelope).chunk(2, dim=-1)  # each (B, N, K, 48)
         w_dir_nk = w_dir_flat.view(B, N, K, 4, self.c_l)
         w_trans_nk = w_trans_flat.view(B, N, K, 4, self.c_l)
@@ -1904,16 +1905,17 @@ class MultipoleEdgeMixerLayer(nn.Module):
             self_term = w_dir_4 * self.inv_sqrt_k
         a_nk = ((proj_raw.float() - self_term.float()) * gamma).to(dtype).transpose(2, 3)  # (B, N, K, 4, 12)
 
-        a_ik = a_nk.reshape(B, N, K, self.total_c) * envelope
-        b_ik = (c_nk * self.order_parity.to(dtype)).reshape(B, N, K, self.total_c) * envelope
-        d_ik = d_nk.reshape(B, N, K, self.total_c) * envelope
+        a_ik = a_nk.reshape(B, N, K, self.total_c) * nbr_mask_f
+        b_ik = (c_nk * self.order_parity.to(dtype)).reshape(B, N, K, self.total_c) * nbr_mask_f
+        d_ik = d_nk.reshape(B, N, K, self.total_c) * nbr_mask_f
 
-        # 5. Fused persistent edge update (1 Linear for in+gate)
+        # 5. Fused persistent edge update (1 Linear for in+gate, masked by binary nbr_mask_f)
         ang_feat = torch.cat([z_ik, a_ik, b_ik, d_ik], dim=-1)
         e_in, e_gate = self.edge_upd_in_gate(ang_feat).chunk(2, dim=-1)
-        e_next = (e_cur + self.edge_upd_out(F.silu(e_in) * e_gate)) * envelope
+        e_next = (e_cur + self.edge_upd_out(F.silu(e_in) * e_gate)) * nbr_mask_f
 
         # 6. Full-Rank 128D Multiplicative Continuous-Filter + Persistent-Edge Triple-Stat Readout
+        # Smooth C^1 envelope applied EXACTLY ONCE here for node aggregation
         e_val = (s_nbr * phi_val + self.edge_to_val(e_next)) * envelope  # (B, N, K, d_geo=128!)
         agg_sum = e_val.sum(dim=2) * self.inv_sqrt_k
         logits = self.edge_to_logit(e_next).float().masked_fill(~nbr_mask.unsqueeze(-1), -1e4)
@@ -1930,7 +1932,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
 
         node_in = torch.cat([agg_sum, agg_attn, agg_max, onsite_norm, onsite_dot], dim=-1)
         s_delta = self.node_fuse(node_in)
-        dh_ent = self.s_out_proj(self.out_norm(s + s_delta)) * self.res_scale.to(dtype)
+        # Direct linear continuous-filter skip (s + agg_sum) + multipole/attention correction s_delta
+        dh_ent = self.s_out_proj(self.out_norm(s + agg_sum + s_delta)) * self.res_scale.to(dtype)
 
         delta_tok = torch.gather(dh_ent.to(in_dtype), 1, safe_id_exp) * has_ent_f
         return delta_tok, e_next, m_next, u_next
