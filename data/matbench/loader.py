@@ -924,6 +924,8 @@ class MatbenchLoader:
         add_rich_element_props = opts.get("add_rich_element_props", False)
         add_wyckoff_sites = opts.get("add_wyckoff_sites", False)
         add_spatial_sites = opts.get("add_spatial_sites", False)
+        max_spatial_sites = int(opts.get("max_spatial_sites", 48))
+        spatial_precompute = str(opts.get("spatial_precompute", "all"))
 
         # ── 尝试加载缓存 ──
         cache_path = self._cache_path(task_name, max_tokens, add_angles,
@@ -940,7 +942,9 @@ class MatbenchLoader:
                                       add_bond_stats=add_bond_stats,
                                       add_rich_element_props=add_rich_element_props,
                                       add_wyckoff_sites=add_wyckoff_sites,
-                                      add_spatial_sites=add_spatial_sites)
+                                      add_spatial_sites=add_spatial_sites,
+                                      max_spatial_sites=max_spatial_sites,
+                                      spatial_precompute=spatial_precompute)
         if cache_path.exists():
             print(f"  💾 Loading cached data: {cache_path}")
             import pickle
@@ -1035,6 +1039,8 @@ class MatbenchLoader:
                 add_rich_element_props=add_rich_element_props,
                 add_wyckoff_sites=add_wyckoff_sites,
                 add_spatial_sites=add_spatial_sites,
+                max_spatial_sites=max_spatial_sites,
+                spatial_precompute=spatial_precompute,
             )
 
         import os
@@ -1101,7 +1107,9 @@ class MatbenchLoader:
                     add_bond_stats: bool = False,
                     add_rich_element_props: bool = False,
                     add_wyckoff_sites: bool = False,
-                    add_spatial_sites: bool = False):
+                    add_spatial_sites: bool = False,
+                    max_spatial_sites: int = 48,
+                    spatial_precompute: str = "all"):
         """生成缓存文件路径（包含所有影响数据内容的参数）。"""
         import pathlib
         cache_dir = pathlib.Path(__file__).parent / "cache"
@@ -1124,6 +1132,10 @@ class MatbenchLoader:
         relprops_tag = "_relprops" if add_rich_element_props else ""
         wyck_tag = "_wyck" if add_wyckoff_sites else ""
         spatial_tag = "_spatial" if add_spatial_sites else ""
+        if add_spatial_sites and int(max_spatial_sites) != 48:
+            spatial_tag += f"N{int(max_spatial_sites)}"
+        if add_spatial_sites and str(spatial_precompute) != "all":
+            spatial_tag += f"_{spatial_precompute}"
         if split_strategy == "official":
             split_tag = f"_official_f{fold}_val{val_ratio:g}"
         elif split_strategy == "random":

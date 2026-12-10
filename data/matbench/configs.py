@@ -130,6 +130,12 @@ _MATBENCH_OPTIONS = [
     ("--add-spatial-sites", {"action": argparse.BooleanOptionalAction, "default": None,
                              "help": "[Matbench] Add primitive-cell spatial sites + E(3)/PBC/supercell-invariant 3D pairwise radial+angular geometry"},
      "add_spatial_sites"),
+    ("--max-spatial-sites", {"type": int, "default": None,
+                             "help": "[Matbench] Max primitive-cell spatial sites retained before kNN (default 48; e.g. 128 for zero-hole large cells)"},
+     "max_spatial_sites"),
+    ("--spatial-precompute", {"type": str, "default": None, "choices": ["all", "knn"],
+                              "help": "[Matbench] Spatial precompute mode: 'all' (pair+knn+dual) or 'knn' (fast real-space kNN only for geo_mixer/multipole)"},
+     "spatial_precompute"),
 ]
 
 # option_key → cache_tag 后缀
@@ -199,5 +205,12 @@ def build_cache_tag(dataset_options: dict) -> str:
     for option_key, suffix in _OPTION_CACHE_TAGS.items():
         if dataset_options.get(option_key):
             tag += suffix
+    if dataset_options.get("add_spatial_sites"):
+        max_sp = int(dataset_options.get("max_spatial_sites", 48))
+        if max_sp != 48:
+            tag += f"N{max_sp}"
+        sp_mode = str(dataset_options.get("spatial_precompute", "all"))
+        if sp_mode != "all":
+            tag += f"_{sp_mode}"
     return tag
 
