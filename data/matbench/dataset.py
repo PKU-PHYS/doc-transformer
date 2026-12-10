@@ -100,25 +100,42 @@ class MatbenchDataset(Dataset):
                         orig_target_idx = j
                         break
 
-                # 截断:保护 target leaf 不被砍掉
+                # 截断: 保护 target leaf 与 spatial_sites 叶子不被砍掉（防止产生 nbr_idx 引用到的幽灵全 0 实体）
                 if len(leaves) > max_tokens:
                     self._n_truncated += 1
                     warnings.warn(
                         f"Document {i} has {len(leaves)} tokens, exceeding "
                         f"max_tokens={max_tokens}. Truncating to {max_tokens} "
-                        f"(target leaf preserved if present).",
+                        f"(target and spatial_sites leaves preserved if fitting).",
                         stacklevel=2,
                     )
-                    if orig_target_idx < 0:
-                        # doc 本身没有 target,普通截断
+                    spatial_indices = [
+                        j for j, lf in enumerate(leaves)
+                        if len(lf.path) >= 3 and lf.path[1] == "spatial_sites"
+                    ]
+                    keep_set = set(spatial_indices)
+                    if orig_target_idx >= 0:
+                        keep_set.add(orig_target_idx)
+                    if len(keep_set) <= max_tokens:
+                        # 保留全部 spatial_sites 与 target，并用前面的非空间特征叶子填满剩余预算
+                        budget_other = max_tokens - len(keep_set)
+                        chosen = []
+                        other_taken = 0
+                        for j in range(len(leaves)):
+                            if j in keep_set:
+                                chosen.append(j)
+                            elif other_taken < budget_other:
+                                chosen.append(j)
+                                other_taken += 1
+                        leaves = [leaves[j] for j in chosen]
+                        target_idx = chosen.index(orig_target_idx) if orig_target_idx >= 0 else -1
+                    elif orig_target_idx < 0:
                         leaves = leaves[:max_tokens]
                         target_idx = -1
                     elif orig_target_idx < max_tokens:
-                        # target 落在窗口内,普通截断已不会丢它
                         leaves = leaves[:max_tokens]
                         target_idx = orig_target_idx
                     else:
-                        # target 落在窗口外:取前 max_tokens-1 个其他叶子,把 target 挪到末尾
                         target_leaf = leaves[orig_target_idx]
                         leaves = leaves[:max_tokens - 1] + [target_leaf]
                         target_idx = max_tokens - 1
@@ -207,6 +224,12 @@ class MatbenchDataset(Dataset):
                                 gid_to_eidx[gid] = eidx
                             if eidx < n_ent:
                                 leaf_ent[li] = eidx
+                    if len(gid_to_eidx) != n_ent:
+                        raise ValueError(
+                            f"Ghost-atom mismatch on sample {i}: mapped {len(gid_to_eidx)} spatial_sites "
+                            f"entities in truncated leaves (max_tokens={len(leaves)}) but spatial tensor has "
+                            f"n_ent={n_ent}. Increase max_tokens or reduce max_spatial_sites."
+                        )
                 if has_any_pair:
                     if sp_feats is not None and sp_feats.size(0) > 0:
                         sb["spatial_pair_feats"] = sp_feats

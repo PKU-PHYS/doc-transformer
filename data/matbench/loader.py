@@ -96,7 +96,9 @@ def structure_to_json(structure, target_val: Optional[float] = None,
                       add_bond_stats: bool = False,
                       add_rich_element_props: bool = False,
                       add_wyckoff_sites: bool = False,
-                      add_spatial_sites: bool = False) -> dict:
+                      add_spatial_sites: bool = False,
+                      max_spatial_sites: int = 48,
+                      spatial_precompute: str = "all") -> dict:
     """
     将 pymatgen Structure 转为精简嵌套 JSON。
 
@@ -438,9 +440,9 @@ def structure_to_json(structure, target_val: Optional[float] = None,
                 round(float(prim_ewald[idx]), 3) if prim_ewald is not None else 0.0,
             )
         )
-        max_spatial = 48
+        max_spatial = int(max_spatial_sites)
         if len(site_order) > max_spatial:
-            # 均匀按元素分层抽样保留 <= 48 个原胞原子
+            # 均匀按元素分层抽样保留 <= max_spatial 个原胞原子
             step = len(site_order) / float(max_spatial)
             site_order = [site_order[int(k * step)] for k in range(max_spatial)]
 
@@ -455,24 +457,25 @@ def structure_to_json(structure, target_val: Optional[float] = None,
 
         frac_arr = np.asarray(frac_list, dtype=np.float64)
         doc["spatial_sites"] = sp_sites
-        doc["_spatial_pair_feats"] = compute_spatial_pair_features(
-            frac_arr,
-            lattice=prim.lattice.matrix,
-            frac_coords=True,
-            r_cut=6.5,
-            r_ang=4.5,
-        )
         doc["_spatial_knn"] = compute_spatial_knn_vectors(
             frac_arr,
             lattice=prim.lattice.matrix,
             frac_coords=True,
             k_neighbors=24,
         )
-        doc["_spatial_dual_feats"] = compute_dual_space_pair_feats(
-            frac_arr,
-            lattice=prim.lattice.matrix,
-            frac_coords=True,
-        )
+        if spatial_precompute != "knn":
+            doc["_spatial_pair_feats"] = compute_spatial_pair_features(
+                frac_arr,
+                lattice=prim.lattice.matrix,
+                frac_coords=True,
+                r_cut=6.5,
+                r_ang=4.5,
+            )
+            doc["_spatial_dual_feats"] = compute_dual_space_pair_feats(
+                frac_arr,
+                lattice=prim.lattice.matrix,
+                frac_coords=True,
+            )
 
     if target_val is not None:
         doc["target"] = round(float(target_val), 6)

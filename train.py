@@ -600,19 +600,49 @@ def train_stage(
                 eff_hl_weight = eff_hl_weight * 0.5 * (1.0 + math.cos(math.pi * (epoch / anneal_epochs)))
 
         for batch_idx, (batched_leaves, batched_masks, padding_mask, bias_indices) in enumerate(loader):
-            padding_mask = padding_mask.to(device)
-            bias_indices = {k: v.to(device) for k, v in bias_indices.items()}
-
             optimizer.zero_grad()
-            
-            with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
-                out = model(batched_leaves, padding_mask, bias_indices=bias_indices)
-                loss = model.compute_loss(
-                    out, batched_leaves, batched_masks,
-                    hl_gauss_weight_override=eff_hl_weight,
-                )
 
-            scaler.scale(loss).backward()
+            # Auto micro-batch OOM guard ONLY on extreme large-S/N buckets (zero overhead on normal batches)
+            cur_B = len(batched_leaves)
+            cur_S = padding_mask.size(1)
+            cur_N = int(bias_indices["spatial_nbr_idx"].size(1)) if "spatial_nbr_idx" in bias_indices else 0
+            n_chunks = 1
+            if bucket_batching and cur_B >= 16:
+                if cur_S > 320 or cur_N > 160:
+                    n_chunks = 4
+                elif cur_S > 280 or cur_N > 96:
+                    n_chunks = 2
+
+            if n_chunks == 1:
+                padding_mask_d = padding_mask.to(device)
+                bias_indices_d = {k: v.to(device) for k, v in bias_indices.items()}
+                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                    out = model(batched_leaves, padding_mask_d, bias_indices=bias_indices_d)
+                    loss = model.compute_loss(
+                        out, batched_leaves, batched_masks,
+                        hl_gauss_weight_override=eff_hl_weight,
+                    )
+                scaler.scale(loss).backward()
+                batch_loss = loss.item()
+            else:
+                chunk_sz = (cur_B + n_chunks - 1) // n_chunks
+                batch_loss = 0.0
+                for st in range(0, cur_B, chunk_sz):
+                    ed = min(st + chunk_sz, cur_B)
+                    w_frac = (ed - st) / float(cur_B)
+                    mb_leaves = batched_leaves[st:ed]
+                    mb_masks = batched_masks[st:ed]
+                    mb_pad = padding_mask[st:ed].to(device)
+                    mb_bias = {k: v[st:ed].to(device) for k, v in bias_indices.items()}
+                    with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                        out = model(mb_leaves, mb_pad, bias_indices=mb_bias)
+                        mb_loss = model.compute_loss(
+                            out, mb_leaves, mb_masks,
+                            hl_gauss_weight_override=eff_hl_weight,
+                        )
+                    scaler.scale(mb_loss * w_frac).backward()
+                    batch_loss += mb_loss.item() * w_frac
+
             scaler.unscale_(optimizer)
             grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             scaler.step(optimizer)
@@ -620,7 +650,6 @@ def train_stage(
             if ema is not None:
                 ema.update(model)
 
-            batch_loss = loss.item()
             epoch_loss += batch_loss
             n_batches += 1
             global_step += 1
@@ -960,8 +989,11 @@ def main():
     parser.add_argument("--use-spatial-dynamic-edge", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable layer-wise dynamic entity-edge co-evolution (updates N x N edge states every 2 layers)")
-    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame", "dual_space", "geo_mixer"],
-                        help="Spatial geometry attention mode: pair (40-dim pairwise), frame (zero-histogram multi-image periodic potential), or dual_space (real-space adaptive frame + exact reciprocal Ewald/Yukawa/Bloch + main-SDPA Pair-Value)")
+    parser.add_argument("--spatial-mode", type=str, default=None, choices=["pair", "frame", "dual_space", "geo_mixer", "multipole"],
+                        help="Spatial geometry attention mode: pair, frame, dual_space, geo_mixer, or multipole (O(NK) l=1..4 spherical-multipole edge-node mixer)")
+    parser.add_argument("--use-qk-temp", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable learnable per-head QK-Norm temperature scaling in ModernDocEncoderLayer")
     parser.add_argument("--spatial-k-neighbors", type=int, default=None,
                         help="Number of nearest spatial/periodic neighbors K in spatial-mode=frame (default 24)")
     parser.add_argument("--spatial-d-edge", type=int, default=None,
@@ -1133,6 +1165,8 @@ def main():
         model_config.use_spatial_dynamic_edge = args.use_spatial_dynamic_edge
     if args.spatial_mode is not None:
         model_config.spatial_mode = args.spatial_mode
+    if args.use_qk_temp is not None:
+        model_config.use_qk_temp = args.use_qk_temp
     if args.spatial_k_neighbors is not None:
         model_config.spatial_k_neighbors = args.spatial_k_neighbors
     if args.spatial_d_edge is not None:

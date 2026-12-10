@@ -869,6 +869,157 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             out_n = model(bl_n, pm_n, bias_indices=bi_n)
         self.assertTrue(torch.isfinite(out_n).all())
 
+    def test_multipole_doc_harmonics_o3_supercell_n1_and_centrosymmetry(self):
+        """4-way consensus multipole_doc: exact real spherical harmonics Addition Theorem (l=1..4),
+        non-zero l=3/l=4 on centrosymmetric Oh & Td sites, exact O(3)+reflection+supercell invariance,
+        N=1 fcc Cu zero-NaN safety, padding invariance, non-spatial bypass, Muon routing & gradients."""
+        import math
+        from pymatgen.core import Lattice, Structure
+        from data.matbench.dataset import MatbenchDataset
+        from data.matbench.loader import structure_to_json
+        from data.base import collate_fn
+        from model.spatial import real_spherical_harmonics_1_to_4, MULTIPOLE_M_DIMS
+
+        # 1. Verify exact Legendre Addition Theorem Y_l(u).Y_l(v) == P_l(u.v) for l=1,2,3,4
+        rng = torch.Generator().manual_seed(42)
+        u = torch.randn(64, 3, generator=rng, dtype=torch.float64)
+        u = u / u.norm(dim=-1, keepdim=True)
+        v = torch.randn(64, 3, generator=rng, dtype=torch.float64)
+        v = v / v.norm(dim=-1, keepdim=True)
+        c = (u * v).sum(dim=-1)
+        Yu = real_spherical_harmonics_1_to_4(u)
+        Yv = real_spherical_harmonics_1_to_4(v)
+        P_exact = [
+            c,
+            0.5 * (3.0 * c ** 2 - 1.0),
+            0.5 * (5.0 * c ** 3 - 3.0 * c),
+            0.125 * (35.0 * c ** 4 - 30.0 * c ** 2 + 3.0),
+        ]
+        off = 0
+        for idx_l, m_d in enumerate(MULTIPOLE_M_DIMS):
+            dot_uv = (Yu[:, off : off + m_d] * Yv[:, off : off + m_d]).sum(dim=-1)
+            norm_u = (Yu[:, off : off + m_d] ** 2).sum(dim=-1)
+            self.assertTrue(torch.allclose(norm_u, torch.ones_like(norm_u), atol=1e-6), f"l={idx_l+1} norm")
+            self.assertTrue(torch.allclose(dot_uv, P_exact[idx_l], atol=1e-6), f"l={idx_l+1} Addition Theorem")
+            off += m_d
+
+        # 2. Verify centrosymmetric regular octahedron (Oh) & tetrahedron (Td): l=1 == 0, l=3/l=4 > 0!
+        oh_dirs = torch.tensor([[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]], dtype=torch.float64)
+        Y_oh = real_spherical_harmonics_1_to_4(oh_dirs).sum(dim=0)
+        self.assertLess(Y_oh[0:3].norm().item(), 1e-6)      # l=1 vanishes on Oh!
+        self.assertGreater(Y_oh[15:24].norm().item(), 2.0)  # l=4 strongly non-zero on Oh!
+
+        td_dirs = torch.tensor([[1,1,1],[1,-1,-1],[-1,1,-1],[-1,-1,1]], dtype=torch.float64) / math.sqrt(3.0)
+        Y_td = real_spherical_harmonics_1_to_4(td_dirs).sum(dim=0)
+        self.assertLess(Y_td[0:3].norm().item(), 1e-6)      # l=1 vanishes on Td!
+        self.assertGreater(Y_td[8:15].norm().item(), 1.5)   # l=3 strongly non-zero on Td!
+
+        # 3. End-to-end multipole_doc invariance, N=1 Cu safety, padding & gradients
+        base = Structure(
+            Lattice.tetragonal(4.0, 4.15),
+            ["Ba", "Ti", "O", "O", "O"],
+            [[0, 0, 0], [0.5, 0.5, 0.53], [0.5, 0.5, 0.0], [0.5, 0.0, 0.5], [0.0, 0.5, 0.5]],
+        )
+        ang = 1.13
+        R = np.array([
+            [math.cos(ang), -math.sin(ang), 0.0],
+            [math.sin(ang),  math.cos(ang), 0.0],
+            [0.0, 0.0, -1.0],
+        ], dtype=np.float64)
+        sup = base.copy()
+        sup.make_supercell([2, 1, 1])
+        sup_o3 = Structure(Lattice(sup.lattice.matrix @ R.T), [s.specie for s in sup], sup.frac_coords)
+        expanded = Structure(Lattice(base.lattice.matrix * 1.10), [s.specie for s in base], base.frac_coords)
+        fcc_cu = Structure(Lattice.from_parameters(2.55, 2.55, 2.55, 60, 60, 60), ["Cu"], [[0, 0, 0]])
+
+        opts = dict(add_composition=True, drop_coords=True, add_spatial_sites=True, spatial_precompute="knn")
+        d1 = structure_to_json(base, target_val=1.5, **opts)
+        d2 = structure_to_json(sup_o3, target_val=1.5, **opts)
+        d_exp = structure_to_json(expanded, target_val=1.5, **opts)
+        d_cu = structure_to_json(fcc_cu, target_val=0.0, **opts)
+        self.assertNotIn("_spatial_pair_feats", d1)
+        self.assertNotIn("_spatial_dual_feats", d1)
+
+        ds1 = MatbenchDataset([d1], max_tokens=256)
+        ds2 = MatbenchDataset([d2], max_tokens=256)
+        ds_exp = MatbenchDataset([d_exp], max_tokens=256)
+        ds_cu = MatbenchDataset([d_cu], max_tokens=256)
+        ds_pair = MatbenchDataset([d1, d_cu], max_tokens=256)
+
+        torch.manual_seed(31)
+        mcfg, _ = get_configs("small", arch="multipole_doc")
+        self.assertEqual(mcfg.spatial_mode, "multipole")
+        self.assertTrue(mcfg.use_qk_temp)
+        self.assertTrue(mcfg.use_attn_res)
+        self.assertTrue(mcfg.use_balanced_emb_norm)
+        mcfg.frozen_lm_dim = 16
+        mcfg.d_model = 32
+        mcfg.n_layers = 2
+        mcfg.n_heads = 4
+        mcfg.d_ff = 64
+        mcfg.dropout = 0.0
+        mcfg.spatial_d_geo = 24
+        mcfg.spatial_d_edge_mixer = 16
+        mcfg.attn_res_blocks = 2
+        mcfg.attn_res_heads = 2
+        mcfg.n_registers = 2
+        mcfg.multi_mask_k = 4
+
+        model = DocumentTransformer(mcfg, _DummyFrozenLM(16))
+        model.set_target_scaler(1.0, 1.0)
+        self.assertIsNotNone(model.transformer.layers[0].multipole_mixer)
+        self.assertIsNotNone(model.transformer.layers[0].qk_log_temp)
+        self.assertIsNone(model.transformer.layers[0].spatial_pv_proj)
+
+        # Verify all 2D multipole_mixer weights sit under transformer.layers.* (Muon-routed)
+        mp_2d = [n for n, p in model.named_parameters() if "multipole_mixer" in n and p.ndim == 2]
+        self.assertGreater(len(mp_2d), 15)
+        for n in mp_2d:
+            self.assertTrue(n.startswith("transformer.layers."), f"Not Muon-routed: {n}")
+
+        # Train 2 steps on mixed batch including N=1 fcc Cu (verifies zero NaNs + full gradients!)
+        bl_p, bm_p, pm_p, bi_p = collate_fn([ds_pair[0], ds_pair[1]], max_tokens=256)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-2)
+        for _ in range(2):
+            opt.zero_grad()
+            out = model(bl_p, pm_p, bias_indices=bi_p)
+            self.assertTrue(torch.isfinite(out).all())
+            loss = model.compute_loss(out, bl_p, bm_p)
+            self.assertTrue(torch.isfinite(loss))
+            loss.backward()
+            opt.step()
+
+        self.assertGreater(model.transformer.multipole_radial_encoder.abs_centers.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].multipole_mixer.edge_upd_out.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].multipole_mixer.u_to_edge_film.weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[1].multipole_mixer.m_U[3].weight.grad.abs().sum().item(), 0.0)
+        self.assertGreater(model.transformer.layers[0].qk_log_temp.grad.abs().sum().item(), 0.0)
+
+        model.eval()
+        bl1, bm1, pm1, bi1 = collate_fn([ds1[0]], max_tokens=256)
+        bl2, bm2, pm2, bi2 = collate_fn([ds2[0]], max_tokens=256)
+        ble, bme, pme, bie = collate_fn([ds_exp[0]], max_tokens=256)
+        blc, bmc, pmc, bic = collate_fn([ds_cu[0]], max_tokens=256)
+        with torch.no_grad():
+            p1 = model.predict_masked_numbers(model(bl1, pm1, bias_indices=bi1), [(0, next(iter(bm1[0].keys())))])
+            p2 = model.predict_masked_numbers(model(bl2, pm2, bias_indices=bi2), [(0, next(iter(bm2[0].keys())))])
+            pe = model.predict_masked_numbers(model(ble, pme, bias_indices=bie), [(0, next(iter(bme[0].keys())))])
+            pc = model.predict_masked_numbers(model(blc, pmc, bias_indices=bic), [(0, next(iter(bmc[0].keys())))])
+            pp = model.predict_masked_numbers(model(bl_p, pm_p, bias_indices=bi_p), [(1, next(iter(bm_p[1].keys())))])
+        self.assertTrue(torch.isfinite(pc).all(), "N=1 fcc Cu produced non-finite prediction!")
+        self.assertTrue(torch.allclose(p1, p2, rtol=2e-3, atol=3e-3), f"O(3)+Supercell mismatch: {p1.item()} vs {p2.item()}")
+        self.assertGreater(abs(p1.item() - pe.item()), 1e-5, f"Uniform strain ignored: {p1.item()} vs {pe.item()}")
+        self.assertTrue(torch.allclose(pp, pc, atol=1e-4), f"Padding mismatch: {pp.item()} vs {pc.item()}")
+
+        # Non-spatial JSON clean bypass
+        ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
+        ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
+        ns_bias = compute_single_structural_bias(ns_leaves)
+        bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
+        with torch.no_grad():
+            out_n = model(bl_n, pm_n, bias_indices=bi_n)
+        self.assertTrue(torch.isfinite(out_n).all())
+
 
 if __name__ == "__main__":
     unittest.main()

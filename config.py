@@ -40,6 +40,8 @@ class ModelConfig:
     use_modern_block: bool = False
     # Per-head RMSNorm on Q and K (仅 use_modern_block=True 生效)
     use_qk_norm: bool = True
+    # Per-head learnable log-temperature after QK-Norm (zero-init -> exact 1.0x initial scale)
+    use_qk_temp: bool = False
     # Gated Attention (Position G1, NeurIPS 2025 Best Paper): Y' = SDPA(Q,K,V) * sigmoid(X W_g)
     use_gated_attn: bool = True
     # Differential Attention (Microsoft Research ICLR Oral): 双 softmax 相减消除无关叶子背景噪声
@@ -72,9 +74,11 @@ class ModelConfig:
     #   "frame"      = zero-histogram multi-image Periodic Potential + Attention-Weighted Dynamic Directional Moments
     #   "dual_space" = zero-histogram Real-Space Adaptive Frame + Exact Reciprocal Ewald/Yukawa/Bloch + Main-SDPA Pair-Value
     #   "geo_mixer"  = pure FlashAttention + O(NK) SO(3)-Equivariant Scalar-Vector Geometric Mixer (zero reciprocal space)
+    #   "multipole"  = pure FlashAttention + Single-Gather O(NK) Spherical-Multipole (l=1..4) Edge-Node Mixer + Global Equilibration
     spatial_mode: str = "pair"
     spatial_k_neighbors: int = 24
     spatial_d_edge: int = 64
+    spatial_d_edge_mixer: int = 32
     spatial_d_geo: int = 128
     spatial_d_vec: int = 64
     # Native Full-Depth Multi-Query [MASK]_1..[MASK]_K Implicit Ensembling ("Attention-Level TabM", 1=off)
@@ -363,6 +367,38 @@ ARCH_PRESETS = {
             spatial_k_neighbors=24,
             spatial_d_geo=128,
             spatial_d_vec=64,
+            use_spatial_pure_attn=False,
+            use_spatial_entity_norm=False,
+            multi_mask_k=8,
+            decode_head_type="mlp",
+        ),
+        "train": dict(
+            optimizer="muon",
+            muon_lr=5e-4,
+            ema_decay=0.995,
+        ),
+    },
+    # 4-Way Consensus Universal Document Transformer ("multipole_doc"):
+    # Balanced RMSNorm + MLP Text Proj + PLR-Octave + Path-FiLM + Block-AttnRes(4,4) + R=4 Registers
+    # + Per-Head Learnable QK-Temp + Single-Gather O(NK) l=1..4 Spherical-Multipole Edge-Node Mixer
+    # + Supercell-Invariant O(N) Global Equilibration + 100% Native FlashAttention.
+    "multipole_doc": {
+        "model": dict(
+            **_MODERN_CORE_MODEL,
+            use_balanced_emb_norm=True,
+            use_mlp_text_proj=True,
+            use_plr_numeric=True,
+            numeric_path_film=True,
+            use_qk_temp=True,
+            use_attn_res=True,
+            attn_res_blocks=4,
+            attn_res_heads=4,
+            n_registers=4,
+            use_spatial=True,
+            spatial_mode="multipole",
+            spatial_k_neighbors=24,
+            spatial_d_geo=128,
+            spatial_d_edge_mixer=32,
             use_spatial_pure_attn=False,
             use_spatial_entity_norm=False,
             multi_mask_k=8,
