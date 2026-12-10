@@ -200,7 +200,7 @@ class ValueEncoder(nn.Module):
                 film_params = self.numeric_path_film_proj(path_context[num_indices])
                 scale_delta, shift = film_params.chunk(2, dim=-1)
                 num_emb = num_emb * (1.0 + torch.tanh(scale_delta)) + shift
-            out[num_indices] = num_emb
+            out[num_indices] = num_emb.to(out.dtype)
             
         if str_indices:
             if lm_embeddings is None:
@@ -209,13 +209,13 @@ class ValueEncoder(nn.Module):
                 raise ValueError(f"lm_embeddings 数量 ({lm_embeddings.shape[0]}) 与字符串节点数量 ({len(str_indices)}) 不符")
             # 注意：lm_embeddings 是已经在 GPU 上的张量
             str_in = lm_embeddings * self.text_rms_scale if self.balanced_norm else lm_embeddings
-            out[str_indices] = self.text_proj(str_in)
+            out[str_indices] = self.text_proj(str_in).to(out.dtype)
             
         if bool_indices:
             bool_tensor = torch.tensor(bool_vals, dtype=torch.float32, device=device).unsqueeze(1) # (N_bool, 1)
-            out[bool_indices] = self.bool_proj(bool_tensor)
+            out[bool_indices] = self.bool_proj(bool_tensor).to(out.dtype)
             
         if mask_indices:
-            out[mask_indices] = self.mask_token.expand(len(mask_indices), -1)
+            out[mask_indices] = self.mask_token.to(out.dtype).expand(len(mask_indices), -1)
             
         return out
