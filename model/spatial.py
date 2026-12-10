@@ -1511,6 +1511,8 @@ class EquivariantGeoMixerLayer(nn.Module):
         dtype = x_tok.dtype
 
         # 1. Pool leaf tokens -> entity states (B, N, D)
+        has_ent_f = has_ent_f.to(dtype)
+        ent_count = ent_count.to(dtype)
         h_ent = torch.zeros(B, N, D, device=x_tok.device, dtype=dtype)
         h_ent.scatter_add_(1, safe_id_exp, x_tok * has_ent_f)
         h_ent = h_ent / ent_count  # (B, N, D)
@@ -1807,12 +1809,29 @@ class MultipoleEdgeMixerLayer(nn.Module):
         B, S, D = x_tok.shape
         N, K = nbr_idx.shape[1], nbr_idx.shape[2]
         dtype = x_tok.dtype
+        has_ent_f = has_ent_f.to(dtype)
+        ent_count = ent_count.to(dtype)
+        rad_feats = rad_feats.to(dtype)
+        Y_14 = Y_14.to(dtype)
+        envelope = envelope.to(dtype)
+        e_state = e_state.to(dtype)
+        m_state = m_state.to(dtype)
+        u_state = u_state.to(dtype)
 
         # 1. Pool leaf tokens -> entity states (B, N, D) & project to d_geo
         h_ent = torch.zeros(B, N, D, device=x_tok.device, dtype=dtype)
         h_ent.scatter_add_(1, safe_id_exp, x_tok * has_ent_f)
         h_ent = h_ent / ent_count
         s = self.s_in_proj(self.in_norm(h_ent))  # (B, N, d_geo)
+        # Align all internal tensors to actual autocast linear dtype (e.g. bf16 under CUDA autocast)
+        op_dtype = s.dtype
+        rad_feats = rad_feats.to(op_dtype)
+        Y_14 = Y_14.to(op_dtype)
+        envelope = envelope.to(op_dtype)
+        e_state = e_state.to(op_dtype)
+        m_state = m_state.to(op_dtype)
+        u_state = u_state.to(op_dtype)
+        dtype = op_dtype
 
         # 2. Strictly supercell-invariant O(N) Global Equilibration State u: [mean, max, min, pop_std]
         ev_f = ent_valid.float().unsqueeze(-1)  # (B, N, 1)
@@ -1944,9 +1963,10 @@ class MultipoleEdgeMixerLayer(nn.Module):
         # Fuse triple-stat edge readout + on-site l=1..4 multipole invariants
         node_in = torch.cat([agg_sum, agg_attn, agg_max] + onsite_norms + onsite_dots, dim=-1)
         s_delta = self.node_fuse(node_in)
+        # 6. Project entity delta back to document tokens
         dh_ent = self.s_out_proj(self.out_norm(s + s_delta)) * self.res_scale.to(dtype)
 
-        delta_tok = torch.gather(dh_ent, 1, safe_id_exp) * has_ent_f
+        delta_tok = torch.gather(dh_ent.to(x_tok.dtype), 1, safe_id_exp) * has_ent_f
         return delta_tok, e_next, m_next, u_next
 
 

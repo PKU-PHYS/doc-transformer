@@ -734,14 +734,17 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             ps = model.predict_masked_numbers(model(bl_s, pm_s, bias_indices=bi_s), [(0, next(iter(bm_s[0].keys())))])
         self.assertTrue(torch.allclose(pp, ps, atol=1e-4), f"Padding mismatch: {pp.item()} vs {ps.item()}")
 
-        # Non-spatial JSON clean bypass
+        # Non-spatial JSON clean bypass + BF16 autocast safety
         ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
         ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
         ns_bias = compute_single_structural_bias(ns_leaves)
         bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
         with torch.no_grad():
             out_n = model(bl_n, pm_n, bias_indices=bi_n)
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out_bf16 = model(bl_p, pm_p, bias_indices=bi_p)
         self.assertTrue(torch.isfinite(out_n).all())
+        self.assertTrue(torch.isfinite(out_bf16).all())
 
     def test_geo_mixer_o3_supercell_strain_and_muon_routing(self):
         """Universal O(NK) SO(3)-equivariant geo_mixer: exact O(3) rotation+reflection+supercell
@@ -860,14 +863,17 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             ps = model.predict_masked_numbers(model(bl_s, pm_s, bias_indices=bi_s), [(0, next(iter(bm_s[0].keys())))])
         self.assertTrue(torch.allclose(pp, ps, atol=1e-4), f"Padding mismatch: {pp.item()} vs {ps.item()}")
 
-        # Non-spatial JSON clean bypass
+        # Non-spatial JSON clean bypass + BF16 autocast safety
         ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
         ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
         ns_bias = compute_single_structural_bias(ns_leaves)
         bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
         with torch.no_grad():
             out_n = model(bl_n, pm_n, bias_indices=bi_n)
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out_bf16 = model(bl_p, pm_p, bias_indices=bi_p)
         self.assertTrue(torch.isfinite(out_n).all())
+        self.assertTrue(torch.isfinite(out_bf16).all())
 
     def test_multipole_doc_harmonics_o3_supercell_n1_and_centrosymmetry(self):
         """4-way consensus multipole_doc: exact real spherical harmonics Addition Theorem (l=1..4),
@@ -1011,14 +1017,17 @@ class TestUniversalSpatialCapability(unittest.TestCase):
         self.assertGreater(abs(p1.item() - pe.item()), 1e-5, f"Uniform strain ignored: {p1.item()} vs {pe.item()}")
         self.assertTrue(torch.allclose(pp, pc, atol=1e-4), f"Padding mismatch: {pp.item()} vs {pc.item()}")
 
-        # Non-spatial JSON clean bypass
+        # Non-spatial JSON clean bypass + BF16 autocast safety
         ns_doc = {"a": 1.0, "b": 2.0, "target": "[MASK]"}
         ns_leaves = JSONParser().parse(ns_doc, ["doc"], [0], [JSONParser._key_hash("doc")], [])
         ns_bias = compute_single_structural_bias(ns_leaves)
         bl_n, _, pm_n, bi_n = collate_fn([(ns_leaves, {2: (1.0, "number")}, ns_bias)], max_tokens=64)
         with torch.no_grad():
             out_n = model(bl_n, pm_n, bias_indices=bi_n)
+            with torch.amp.autocast("cpu", dtype=torch.bfloat16):
+                out_bf16 = model(bl_p, pm_p, bias_indices=bi_p)
         self.assertTrue(torch.isfinite(out_n).all())
+        self.assertTrue(torch.isfinite(out_bf16).all())
 
 
 if __name__ == "__main__":
