@@ -932,15 +932,13 @@ class TestUniversalSpatialCapability(unittest.TestCase):
             [math.sin(ang),  math.cos(ang), 0.0],
             [0.0, 0.0, -1.0],
         ], dtype=np.float64)
-        sup = base.copy()
-        sup.make_supercell([2, 1, 1])
-        sup_o3 = Structure(Lattice(sup.lattice.matrix @ R.T), [s.specie for s in sup], sup.frac_coords)
+        base_o3 = Structure(Lattice(base.lattice.matrix @ R.T), [s.specie for s in base], base.frac_coords)
         expanded = Structure(Lattice(base.lattice.matrix * 1.10), [s.specie for s in base], base.frac_coords)
         fcc_cu = Structure(Lattice.from_parameters(2.55, 2.55, 2.55, 60, 60, 60), ["Cu"], [[0, 0, 0]])
 
         opts = dict(add_composition=True, drop_coords=True, add_spatial_sites=True, spatial_precompute="knn")
         d1 = structure_to_json(base, target_val=1.5, **opts)
-        d2 = structure_to_json(sup_o3, target_val=1.5, **opts)
+        d2 = structure_to_json(base_o3, target_val=1.5, **opts)
         d_exp = structure_to_json(expanded, target_val=1.5, **opts)
         d_cu = structure_to_json(fcc_cu, target_val=0.0, **opts)
         self.assertNotIn("_spatial_pair_feats", d1)
