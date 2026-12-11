@@ -262,6 +262,9 @@ class ModernDocEncoderLayer(nn.Module):
         geo_d_geo: int = 128,
         geo_d_vec: int = 64,
         geo_d_edge: int = 32,
+        geo_rad_dim: int = GEO_MIXER_RAD_DIM,
+        geo_center_gate: bool = False,
+        geo_global_readout: bool = False,
         layer_idx: int = 0,
         drop_path: float = 0.0,
     ):
@@ -340,8 +343,10 @@ class ModernDocEncoderLayer(nn.Module):
                 d_model=d_model,
                 d_geo=geo_d_geo,
                 d_edge=geo_d_edge,
-                rad_dim=GEO_MIXER_RAD_DIM,
+                rad_dim=geo_rad_dim,
                 dropout=dropout,
+                center_gate=geo_center_gate,
+                global_readout=geo_global_readout,
             )
             self.geo_mixer = None
             self.drop_path_geo = DropPath(drop_path)
@@ -690,6 +695,7 @@ class GlobalTransformer(nn.Module):
                 config.drop_path_rate * i / max(1, config.n_layers - 1)
                 for i in range(config.n_layers)
             ]
+            mp_rad_dim = 36 if config.spatial_radial_mode == "plateau" else GEO_MIXER_RAD_DIM
             self.layers = nn.ModuleList([
                 ModernDocEncoderLayer(
                     d_model=config.d_model,
@@ -708,6 +714,9 @@ class GlobalTransformer(nn.Module):
                     geo_d_geo=config.spatial_d_geo,
                     geo_d_vec=config.spatial_d_vec,
                     geo_d_edge=config.spatial_d_edge_mixer,
+                    geo_rad_dim=mp_rad_dim,
+                    geo_center_gate=config.spatial_center_gate,
+                    geo_global_readout=config.spatial_global_readout,
                     layer_idx=i,
                     drop_path=dpr[i],
                 )
@@ -752,13 +761,24 @@ class GlobalTransformer(nn.Module):
                 self.spatial_encoder = None
                 self.frame_spatial_layers = None
                 self.geo_radial_encoder = None
-                self.multipole_radial_encoder = MultipoleRadialEncoder()
+                self.multipole_radial_encoder = MultipoleRadialEncoder(
+                    radial_mode=config.spatial_radial_mode
+                )
                 self.geo_d_vec = 0
                 self.geo_d_edge = config.spatial_d_edge_mixer
+                if config.spatial_global_readout:
+                    self.mp_u_readout_norm = RMSNorm(config.d_model)
+                    self.mp_u_readout_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+                    nn.init.zeros_(self.mp_u_readout_proj.weight)
+                else:
+                    self.mp_u_readout_norm = None
+                    self.mp_u_readout_proj = None
             elif self.use_spatial and self.spatial_mode == "geo_mixer":
                 self.spatial_encoder = None
                 self.frame_spatial_layers = None
                 self.multipole_radial_encoder = None
+                self.mp_u_readout_norm = None
+                self.mp_u_readout_proj = None
                 self.geo_radial_encoder = GeoRadialBasisEncoder()
                 self.geo_d_vec = config.spatial_d_vec
                 self.geo_d_edge = 0
@@ -766,6 +786,8 @@ class GlobalTransformer(nn.Module):
                 self.spatial_encoder = None
                 self.geo_radial_encoder = None
                 self.multipole_radial_encoder = None
+                self.mp_u_readout_norm = None
+                self.mp_u_readout_proj = None
                 self.geo_d_vec = 0
                 self.geo_d_edge = 0
                 self.frame_spatial_layers = nn.ModuleList([
@@ -1272,7 +1294,12 @@ class GlobalTransformer(nn.Module):
                             sp_pure_ctx = (sp_edge_state, sp_pure_ctx[1])
                     if self.use_pairformer and str(i) in self.pair_updates:
                         z = self.pair_updates[str(i)](z, out[:, R:, :], padding_mask=padding_mask)
-            return self.out_norm(out[:, R:, :])
+            out_tok = out[:, R:, :]
+            if mp_ctx is not None and getattr(self, "mp_u_readout_proj", None) is not None:
+                has_any_ent = mp_ctx[8].any(dim=1).to(out_tok.dtype).view(B, 1, 1)
+                u_ro = self.mp_u_readout_proj(self.mp_u_readout_norm(mp_u_state.to(out_tok.dtype)))
+                out_tok = out_tok + u_ro.unsqueeze(1) * has_any_ent
+            return self.out_norm(out_tok)
 
         # ── Legacy nn.TransformerEncoder path ──
         pad_bias_3d = None

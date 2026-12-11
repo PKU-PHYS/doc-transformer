@@ -81,6 +81,9 @@ class ModelConfig:
     spatial_d_edge_mixer: int = 32
     spatial_d_geo: int = 128
     spatial_d_vec: int = 64
+    spatial_radial_mode: str = "cosine"
+    spatial_center_gate: bool = False
+    spatial_global_readout: bool = False
     # Native Full-Depth Multi-Query [MASK]_1..[MASK]_K Implicit Ensembling ("Attention-Level TabM", 1=off)
     multi_mask_k: int = 1
     # Document Pairformer (AlphaFold3 启发): 轻量级动态 Pair 表征 (B,S,S,pair_dim) + 外积更新 + 三角乘法

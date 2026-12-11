@@ -1354,17 +1354,26 @@ GEO_MIXER_RAD_DIM = 20
 class GeoRadialBasisEncoder(nn.Module):
     """Precomputes universal continuous radial basis + unit directions + smooth envelope ONCE."""
 
-    def __init__(self, n_abs_rbf: int = 8, n_rel_rbf: int = 8):
+    def __init__(self, n_abs_rbf: int = 8, n_rel_rbf: int = 8, radial_mode: str = "cosine"):
         super().__init__()
+        self.radial_mode = str(radial_mode)
+        if self.radial_mode == "plateau":
+            n_abs_rbf = 16
+            n_rel_rbf = 16
+            abs_lo, abs_hi, abs_sigma = 0.30, 2.20, 0.14
+            rel_lo, rel_hi, rel_sigma = 0.65, 3.40, 0.16
+        else:
+            abs_lo, abs_hi, abs_sigma = 0.40, 2.60, 0.35
+            rel_lo, rel_hi, rel_sigma = 0.70, 3.20, 0.40
         self.n_abs_rbf = n_abs_rbf
         self.n_rel_rbf = n_rel_rbf
         self.out_dim = n_abs_rbf + n_rel_rbf + 4
-        # Absolute log1p(r) centers spanning ~0.5 to ~13+ physical units
-        self.abs_centers = nn.Parameter(torch.linspace(0.4, 2.6, n_abs_rbf))
-        self.abs_log_widths = nn.Parameter(torch.full((n_abs_rbf,), math.log(0.35)))
-        # Scale-invariant relative r / d_ref centers spanning ~0.7x to ~3.2x local bond length
-        self.rel_centers = nn.Parameter(torch.linspace(0.7, 3.2, n_rel_rbf))
-        self.rel_log_widths = nn.Parameter(torch.full((n_rel_rbf,), math.log(0.40)))
+        # Absolute log1p(r) centers
+        self.abs_centers = nn.Parameter(torch.linspace(abs_lo, abs_hi, n_abs_rbf))
+        self.abs_log_widths = nn.Parameter(torch.full((n_abs_rbf,), math.log(abs_sigma)))
+        # Scale-invariant relative r / d_ref centers
+        self.rel_centers = nn.Parameter(torch.linspace(rel_lo, rel_hi, n_rel_rbf))
+        self.rel_log_widths = nn.Parameter(torch.full((n_rel_rbf,), math.log(rel_sigma)))
 
     def forward(
         self,
@@ -1377,7 +1386,7 @@ class GeoRadialBasisEncoder(nn.Module):
             nbr_vec: (B, N, K, 3) relative displacement vectors
             nbr_mask: (B, N, K) bool valid neighbor mask
         Returns:
-            rad_feats: (B, N, K, 20) in target_dtype
+            rad_feats: (B, N, K, out_dim) in target_dtype
             unit_dir: (B, N, K, 3) in target_dtype
             envelope: (B, N, K, 1) in target_dtype
         """
@@ -1386,10 +1395,10 @@ class GeoRadialBasisEncoder(nn.Module):
         dist = torch.linalg.norm(v, dim=-1).clamp(min=1e-6)  # (B, N, K)
         unit_dir = (v / dist.unsqueeze(-1)) * m_f.unsqueeze(-1)  # (B, N, K, 3)
 
-        # Robust local reference scale: mean of top-m smallest valid neighbor distances (m <= 4)
-        # Immune to single short-bond (e.g., O-H / C-H) outliers while strictly O(3)-invariant.
+        # Local reference scale: exact d_min in plateau mode (uncorrupted for low-CN atoms),
+        # or mean of top-4 smallest valid distances in legacy cosine mode.
         K = dist.size(-1)
-        m_top = min(4, max(1, K))
+        m_top = 1 if self.radial_mode == "plateau" else min(4, max(1, K))
         dist_for_min = dist.masked_fill(~nbr_mask, 1e6)
         top_vals, _ = torch.topk(dist_for_min, k=m_top, dim=-1, largest=False)
         top_valid = top_vals < 5e5
@@ -1397,10 +1406,14 @@ class GeoRadialBasisEncoder(nn.Module):
         d_ref = (top_vals * top_valid.float()).sum(dim=-1, keepdim=True) / top_cnt  # (B, N, 1)
         d_ref = d_ref.clamp(min=1e-3)
 
-        # Smooth C^1 cosine envelope anchored to each entity's adaptive K-th neighbor radius
+        # Smooth C^1 cutoff envelope anchored to each entity's adaptive K-th neighbor radius
         dist_for_max = dist.masked_fill(~nbr_mask, 0.0)
         r_max = dist_for_max.amax(dim=-1, keepdim=True).clamp(min=1e-3) * 1.05  # (B, N, 1)
-        u_env = (dist / r_max).clamp(0.0, 1.0)
+        if self.radial_mode == "plateau":
+            # Flat 1.0 plateau for u <= 0.65 (preserves 1st & 2nd shells), smooth C^1 cosine rolloff on [0.65, 1.0]
+            u_env = ((dist / r_max - 0.65) / 0.35).clamp(0.0, 1.0)
+        else:
+            u_env = (dist / r_max).clamp(0.0, 1.0)
         envelope = (0.5 * (1.0 + torch.cos(math.pi * u_env))) * m_f  # (B, N, K)
 
         log_r = torch.log1p(dist)  # (B, N, K)
@@ -1702,6 +1715,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         rad_dim: int = GEO_MIXER_RAD_DIM,
         k_ref: float = 8.0,
         dropout: float = 0.0,
+        center_gate: bool = False,
+        global_readout: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1711,6 +1726,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.total_c = MULTIPOLE_TOTAL_C      # 48
         self.inv_sqrt_k = 1.0 / math.sqrt(float(k_ref))
         self.drop = nn.Dropout(dropout)
+        self.center_gate = bool(center_gate)
+        self.global_readout = bool(global_readout)
 
         # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
         self.register_buffer(
@@ -1760,6 +1777,19 @@ class MultipoleEdgeMixerLayer(nn.Module):
         # Triple-statistic edge -> node readout (full-rank 128D multiplicative filter + edge correction)
         self.edge_to_val = nn.Linear(d_edge, d_geo, bias=False)
         self.edge_to_logit = nn.Linear(d_edge, 4)  # 4-head edge attention
+        if self.center_gate:
+            # Zero-init center-atom gate -> exact 1.0x initial scale on full-rank pair filter
+            self.s_center_gate = nn.Linear(d_geo, d_geo)
+            nn.init.zeros_(self.s_center_gate.weight)
+            nn.init.zeros_(self.s_center_gate.bias)
+        else:
+            self.s_center_gate = None
+        if self.global_readout:
+            # Zero-init global equilibration feedback u_next -> entity node state
+            self.u_to_node = nn.Linear(d_model, d_geo, bias=False)
+            nn.init.zeros_(self.u_to_node.weight)
+        else:
+            self.u_to_node = None
 
         # Batched on-site O(N) multipole invariants (4 orders x 12 x 12, bias-free -> exact O(3))
         scale = 1.0 / math.sqrt(float(self.c_l))
@@ -1825,7 +1855,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         m_state = m_state.to(dtype)      # (B, N, 4, 9, 12)
         u_state = u_state.to(dtype)
 
-        # 2. Strictly supercell-invariant O(N) Global Equilibration State u: [mean, max, min, pop_std]
+        # 2. Strictly supercell-invariant O(N) Global Equilibration State u: [mean, max/LSE+, min/LSE-, pop_std]
         ev_f = ent_valid.float().unsqueeze(-1)
         n_valid = ev_f.sum(dim=1).clamp(min=1.0)
         has_any_ent = ent_valid.any(dim=1).float().unsqueeze(-1)
@@ -1833,8 +1863,17 @@ class MultipoleEdgeMixerLayer(nn.Module):
         s_mean = (s_f * ev_f).sum(dim=1) / n_valid
         s_var = (((s_f - s_mean.unsqueeze(1)) ** 2) * ev_f).sum(dim=1) / n_valid
         s_std = torch.sqrt(s_var + 1e-6) * has_any_ent
-        s_max = s_f.masked_fill(~ent_valid.unsqueeze(-1), -1e4).amax(dim=1) * has_any_ent
-        s_min = s_f.masked_fill(~ent_valid.unsqueeze(-1), 1e4).amin(dim=1) * has_any_ent
+        if self.global_readout:
+            # Smooth supercell-invariant LogSumExp extrema (tau=2.0): exact replication invariance + multi-site grads
+            tau = 2.0
+            log_n = torch.log(n_valid)
+            s_pos = (s_f * tau).masked_fill(~ent_valid.unsqueeze(-1), -1e4)
+            s_max = ((torch.logsumexp(s_pos, dim=1) - log_n) / tau) * has_any_ent
+            s_neg = (-s_f * tau).masked_fill(~ent_valid.unsqueeze(-1), -1e4)
+            s_min = (-(torch.logsumexp(s_neg, dim=1) - log_n) / tau) * has_any_ent
+        else:
+            s_max = s_f.masked_fill(~ent_valid.unsqueeze(-1), -1e4).amax(dim=1) * has_any_ent
+            s_min = s_f.masked_fill(~ent_valid.unsqueeze(-1), 1e4).amin(dim=1) * has_any_ent
         u_delta = self.drop(self.u_pool_proj(torch.cat([s_mean, s_max, s_min, s_std], dim=-1).to(dtype)))
         u_next = u_state + u_delta * has_any_ent.to(dtype)
 
@@ -1917,14 +1956,27 @@ class MultipoleEdgeMixerLayer(nn.Module):
         e_next = (e_cur + self.drop(self.edge_upd_out(F.silu(e_in) * e_gate))) * nbr_mask_f
 
         # 6. Full-Rank 128D Multiplicative Continuous-Filter + Persistent-Edge Triple-Stat Readout
-        # Smooth C^1 envelope applied EXACTLY ONCE here for node aggregation
-        e_val = (s_nbr * phi_val + self.edge_to_val(e_next)) * envelope  # (B, N, K, d_geo=128!)
-        agg_sum = e_val.sum(dim=2) * self.inv_sqrt_k
-        logits = self.edge_to_logit(e_next).float().masked_fill(~nbr_mask.unsqueeze(-1), -1e4)
-        alpha = F.softmax(logits, dim=2).to(dtype) * nbr_mask.to(dtype).unsqueeze(-1)
-        agg_attn = torch.einsum("bnkh,bnkhd->bnhd", alpha, e_val.view(B, N, K, 4, self.d_geo // 4)).reshape(B, N, self.d_geo)
         has_nbr = nbr_mask.any(dim=2, keepdim=True).to(dtype)
-        agg_max = e_val.masked_fill(~nbr_mask.unsqueeze(-1), -1e4).amax(dim=2) * has_nbr
+        if self.s_center_gate is not None:
+            c_gate = 1.0 + torch.tanh(self.s_center_gate(s)).unsqueeze(2)
+            e_val_raw = (s_nbr * c_gate * phi_val + self.edge_to_val(e_next)) * nbr_mask_f
+            e_val_env = e_val_raw * envelope
+            agg_sum = e_val_env.sum(dim=2) * self.inv_sqrt_k
+            # Smooth C^1 log-envelope bias on attention logits keeps full value amplitude inside plateau
+            logits = (
+                self.edge_to_logit(e_next).float() + torch.log(envelope.float().clamp(min=1e-4))
+            ).masked_fill(~nbr_mask.unsqueeze(-1), -1e4)
+            alpha = F.softmax(logits, dim=2).to(dtype) * nbr_mask.to(dtype).unsqueeze(-1)
+            agg_attn = torch.einsum("bnkh,bnkhd->bnhd", alpha, e_val_raw.view(B, N, K, 4, self.d_geo // 4)).reshape(B, N, self.d_geo)
+            agg_max = e_val_env.masked_fill(~nbr_mask.unsqueeze(-1), -1e4).amax(dim=2) * has_nbr
+        else:
+            # Smooth C^1 envelope applied EXACTLY ONCE here for node aggregation
+            e_val = (s_nbr * phi_val + self.edge_to_val(e_next)) * envelope  # (B, N, K, d_geo=128!)
+            agg_sum = e_val.sum(dim=2) * self.inv_sqrt_k
+            logits = self.edge_to_logit(e_next).float().masked_fill(~nbr_mask.unsqueeze(-1), -1e4)
+            alpha = F.softmax(logits, dim=2).to(dtype) * nbr_mask.to(dtype).unsqueeze(-1)
+            agg_attn = torch.einsum("bnkh,bnkhd->bnhd", alpha, e_val.view(B, N, K, 4, self.d_geo // 4)).reshape(B, N, self.d_geo)
+            agg_max = e_val.masked_fill(~nbr_mask.unsqueeze(-1), -1e4).amax(dim=2) * has_nbr
 
         # ONE batched cuBLAS GEMM for ALL 4 orders' on-site multipole invariants
         u_m = torch.matmul(m_next, self.m_U_weight.to(dtype))  # (B, N, 4, 9, 12)
@@ -1934,8 +1986,11 @@ class MultipoleEdgeMixerLayer(nn.Module):
 
         node_in = torch.cat([agg_sum, agg_attn, agg_max, onsite_norm, onsite_dot], dim=-1)
         s_delta = self.drop(self.node_fuse(node_in))
+        node_sum = s + agg_sum + s_delta
+        if self.u_to_node is not None:
+            node_sum = node_sum + self.drop(self.u_to_node(self.u_norm(u_next))).unsqueeze(1)
         # Direct linear continuous-filter skip (s + agg_sum) + multipole/attention correction s_delta
-        dh_ent = self.s_out_proj(self.out_norm(s + agg_sum + s_delta)) * self.res_scale.to(dtype)
+        dh_ent = self.s_out_proj(self.out_norm(node_sum)) * self.res_scale.to(dtype)
 
         delta_tok = torch.gather(dh_ent.to(in_dtype), 1, safe_id_exp) * has_ent_f
         return delta_tok, e_next, m_next, u_next

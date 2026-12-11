@@ -1179,8 +1179,19 @@ def main():
                         help="Number of nearest spatial/periodic neighbors K in spatial-mode=frame (default 24)")
     parser.add_argument("--spatial-d-edge", type=int, default=None,
                         help="Edge embedding channels for SpatialGeometryEncoder (default 64)")
+    parser.add_argument("--spatial-d-edge-mixer", type=int, default=None,
+                        help="Persistent edge channels for MultipoleEdgeMixerLayer (default 32)")
     parser.add_argument("--spatial-d-geo", type=int, default=None,
                         help="Geometric message passing hidden dim (default 128)")
+    parser.add_argument("--spatial-radial-mode", type=str, default=None,
+                        choices=["cosine", "plateau"],
+                        help="Radial basis & cutoff mode for multipole mixer: cosine (legacy 8+8) or plateau (16+16 sharp RBF + flat u<=0.65 cutoff)")
+    parser.add_argument("--spatial-center-gate", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable center-conditioned 128D continuous filter + log-envelope attention in multipole mixer")
+    parser.add_argument("--spatial-global-readout", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable supercell-invariant smooth LSE global equilibration state u feedback to nodes & document readout")
     parser.add_argument("--multi-mask-k", type=int, default=None,
                         help="Full-depth mutually-masked Multi-Query [MASK]_K implicit ensemble count (1=off)")
     parser.add_argument("--use-pairformer", action=argparse.BooleanOptionalAction,
@@ -1361,8 +1372,16 @@ def main():
         model_config.spatial_k_neighbors = args.spatial_k_neighbors
     if args.spatial_d_edge is not None:
         model_config.spatial_d_edge = args.spatial_d_edge
+    if args.spatial_d_edge_mixer is not None:
+        model_config.spatial_d_edge_mixer = args.spatial_d_edge_mixer
     if args.spatial_d_geo is not None:
         model_config.spatial_d_geo = args.spatial_d_geo
+    if args.spatial_radial_mode is not None:
+        model_config.spatial_radial_mode = args.spatial_radial_mode
+    if args.spatial_center_gate is not None:
+        model_config.spatial_center_gate = args.spatial_center_gate
+    if args.spatial_global_readout is not None:
+        model_config.spatial_global_readout = args.spatial_global_readout
     if args.multi_mask_k is not None:
         model_config.multi_mask_k = args.multi_mask_k
     if args.use_pairformer is not None:
