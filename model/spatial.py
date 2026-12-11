@@ -1701,6 +1701,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         d_edge: int = 32,
         rad_dim: int = GEO_MIXER_RAD_DIM,
         k_ref: float = 8.0,
+        dropout: float = 0.0,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1709,6 +1710,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.c_l = MULTIPOLE_C                # 12 per order
         self.total_c = MULTIPOLE_TOTAL_C      # 48
         self.inv_sqrt_k = 1.0 / math.sqrt(float(k_ref))
+        self.drop = nn.Dropout(dropout)
 
         # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
         self.register_buffer(
@@ -1833,7 +1835,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         s_std = torch.sqrt(s_var + 1e-6) * has_any_ent
         s_max = s_f.masked_fill(~ent_valid.unsqueeze(-1), -1e4).amax(dim=1) * has_any_ent
         s_min = s_f.masked_fill(~ent_valid.unsqueeze(-1), 1e4).amin(dim=1) * has_any_ent
-        u_delta = self.u_pool_proj(torch.cat([s_mean, s_max, s_min, s_std], dim=-1).to(dtype))
+        u_delta = self.drop(self.u_pool_proj(torch.cat([s_mean, s_max, s_min, s_std], dim=-1).to(dtype)))
         u_next = u_state + u_delta * has_any_ent.to(dtype)
 
         # 3. Fused q/k/u/v projection + SINGLE neighbor gather for (s_nbr, s_k_nbr, s_v_nbr)
@@ -1912,7 +1914,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         # 5. Fused persistent edge update (1 Linear for in+gate, masked by binary nbr_mask_f)
         ang_feat = torch.cat([z_ik, a_ik, b_ik, d_ik], dim=-1)
         e_in, e_gate = self.edge_upd_in_gate(ang_feat).chunk(2, dim=-1)
-        e_next = (e_cur + self.edge_upd_out(F.silu(e_in) * e_gate)) * nbr_mask_f
+        e_next = (e_cur + self.drop(self.edge_upd_out(F.silu(e_in) * e_gate))) * nbr_mask_f
 
         # 6. Full-Rank 128D Multiplicative Continuous-Filter + Persistent-Edge Triple-Stat Readout
         # Smooth C^1 envelope applied EXACTLY ONCE here for node aggregation
@@ -1931,7 +1933,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         onsite_dot = (u_m.float() * v_m.float()).sum(dim=-2).to(dtype).reshape(B, N, self.total_c)
 
         node_in = torch.cat([agg_sum, agg_attn, agg_max, onsite_norm, onsite_dot], dim=-1)
-        s_delta = self.node_fuse(node_in)
+        s_delta = self.drop(self.node_fuse(node_in))
         # Direct linear continuous-filter skip (s + agg_sum) + multipole/attention correction s_delta
         dh_ent = self.s_out_proj(self.out_norm(s + agg_sum + s_delta)) * self.res_scale.to(dtype)
 

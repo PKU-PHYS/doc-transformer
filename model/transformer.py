@@ -341,6 +341,7 @@ class ModernDocEncoderLayer(nn.Module):
                 d_geo=geo_d_geo,
                 d_edge=geo_d_edge,
                 rad_dim=GEO_MIXER_RAD_DIM,
+                dropout=dropout,
             )
             self.geo_mixer = None
             self.drop_path_geo = DropPath(drop_path)
@@ -891,6 +892,8 @@ class GlobalTransformer(nn.Module):
                 eb = extra_attn_bias.to(dtype=x.dtype)
                 if R > 0:
                     eb = F.pad(eb, (R, 0, R, 0), value=0.0)
+                    # Registers must respect the same extra-query exclusion mask as context tokens
+                    eb[:, :, :R, R:] = eb[:, :, R:R + 1, R:]
                 pad_bias_4d = eb if pad_bias_4d is None else (pad_bias_4d + eb)
 
             def _expand_for_registers(bias_4d: Optional[Tensor], layer_i: int) -> Optional[Tensor]:

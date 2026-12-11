@@ -372,6 +372,85 @@ class LengthBucketBatchSampler(torch.utils.data.Sampler):
         return (len(self.lengths) + self.batch_size - 1) // self.batch_size
 
 
+class PairedQuartileBucketBatchSampler(torch.utils.data.Sampler):
+    """Length-matched micro-batches paired across all length quartiles per optimizer step.
+
+    Eliminates both padding waste (each micro-batch comes from a single length quartile)
+    and target/complexity batch correlation (each optimizer step accumulates exact
+    sample-weighted gradients across all quartiles, matching i.i.d. full-batch gradients
+    whenever the model has no BatchNorm).
+    """
+
+    def __init__(self, lengths, batch_size: int, n_quartiles: int = 4):
+        self.lengths = list(lengths)
+        self.batch_size = max(1, int(batch_size))
+        self.n_quartiles = max(1, int(n_quartiles))
+        self.last_step_plan = []
+        self._last_num_mbs = 0
+
+    @property
+    def num_optimizer_steps(self) -> int:
+        n = len(self.lengths)
+        return (n + self.batch_size - 1) // self.batch_size if n > 0 else 0
+
+    def __iter__(self):
+        n = len(self.lengths)
+        if n == 0:
+            self.last_step_plan = []
+            self._last_num_mbs = 0
+            return iter([])
+
+        n_steps = self.num_optimizer_steps
+        q_cnt = min(self.n_quartiles, self.batch_size, n)
+
+        # Random tie-breaking among equal-length documents every epoch
+        tie_rank = torch.randperm(n).tolist()
+        sorted_idx = sorted(range(n), key=lambda i: (self.lengths[i], tie_rank[i]))
+
+        # Split into Q contiguous length-quartile pools and shuffle within each pool
+        pools = []
+        for q in range(q_cnt):
+            st = (q * n) // q_cnt
+            ed = ((q + 1) * n) // q_cnt
+            pool = sorted_idx[st:ed]
+            if len(pool) > 1:
+                perm = torch.randperm(len(pool)).tolist()
+                pool = [pool[p] for p in perm]
+            pools.append(pool)
+
+        # Build exactly n_steps optimizer steps, each taking a balanced slice from every quartile
+        steps = []
+        for s in range(n_steps):
+            mbs = []
+            for pool in pools:
+                p_len = len(pool)
+                st = (s * p_len) // n_steps
+                ed = ((s + 1) * p_len) // n_steps
+                if ed > st:
+                    mbs.append(pool[st:ed])
+            if mbs:
+                steps.append(mbs)
+
+        step_order = torch.randperm(len(steps)).tolist()
+        ordered_steps = [steps[i] for i in step_order]
+        self.last_step_plan = [
+            (len(mbs), sum(len(mb) for mb in mbs))
+            for mbs in ordered_steps
+        ]
+        flat_batches = [mb for mbs in ordered_steps for mb in mbs]
+        self._last_num_mbs = len(flat_batches)
+        return iter(flat_batches)
+
+    def __len__(self) -> int:
+        if self._last_num_mbs > 0:
+            return self._last_num_mbs
+        n = len(self.lengths)
+        if n == 0:
+            return 0
+        q_cnt = min(self.n_quartiles, self.batch_size, n)
+        return self.num_optimizer_steps * q_cnt
+
+
 def train_stage(
     model: DocumentTransformer,
     frozen_lm: FrozenLM,
@@ -391,6 +470,7 @@ def train_stage(
     eval_test: bool = False,
     eval_test_final_only: bool = False,
     bucket_batching: bool = False,
+    paired_bucket_batching: bool = False,
     eval_metric: str = "rmse",
     log_every: int = 50,
     eval_train_every: int = 1,
@@ -443,10 +523,16 @@ def train_stage(
             or ".lambda_" in name
         ):
             no_decay_params.append(p)
-        elif use_muon and p.ndim == 2 and (
-            name.startswith("transformer.layers.")
-            or name.startswith("transformer.encoder.")
-            or name.startswith("transformer.frame_spatial_layers.")
+        elif (
+            use_muon
+            and p.ndim == 2
+            and ".multipole_mixer." not in name
+            and ".geo_mixer." not in name
+            and (
+                name.startswith("transformer.layers.")
+                or name.startswith("transformer.encoder.")
+                or name.startswith("transformer.frame_spatial_layers.")
+            )
         ):
             muon_params.append(p)
         else:
@@ -539,7 +625,25 @@ def train_stage(
     }
 
     _collate = functools.partial(collate_fn, max_tokens=model_config.max_tokens)
-    if bucket_batching and hasattr(dataset, "_all_leaves"):
+    use_length_eval_bucket = bool(bucket_batching or paired_bucket_batching)
+    paired_sampler = None
+    if paired_bucket_batching and hasattr(dataset, "_all_leaves"):
+        train_lengths = [len(lv) for lv in dataset._all_leaves]
+        paired_sampler = PairedQuartileBucketBatchSampler(
+            train_lengths, train_config.batch_size, n_quartiles=4
+        )
+        loader = DataLoader(
+            dataset,
+            batch_sampler=paired_sampler,
+            collate_fn=_collate,
+            num_workers=train_config.num_workers,
+        )
+        print(
+            f"  📦 Paired 4-quartile micro-batching enabled "
+            f"(avg_len={sum(train_lengths)/max(1,len(train_lengths)):.1f}, "
+            f"steps/ep={paired_sampler.num_optimizer_steps})"
+        )
+    elif bucket_batching and hasattr(dataset, "_all_leaves"):
         train_lengths = [len(lv) for lv in dataset._all_leaves]
         loader = DataLoader(
             dataset,
@@ -559,7 +663,7 @@ def train_stage(
 
     val_loader = None
     if val_dataset is not None:
-        if bucket_batching and hasattr(val_dataset, "_all_leaves"):
+        if use_length_eval_bucket and hasattr(val_dataset, "_all_leaves"):
             val_lengths = [len(lv) for lv in val_dataset._all_leaves]
             val_loader = DataLoader(
                 val_dataset,
@@ -578,7 +682,7 @@ def train_stage(
 
     test_loader = None
     if eval_test and test_dataset is not None:
-        if bucket_batching and hasattr(test_dataset, "_all_leaves"):
+        if use_length_eval_bucket and hasattr(test_dataset, "_all_leaves"):
             test_lengths = [len(lv) for lv in test_dataset._all_leaves]
             test_loader = DataLoader(
                 test_dataset,
@@ -614,80 +718,140 @@ def train_stage(
             else:
                 eff_hl_weight = eff_hl_weight * 0.5 * (1.0 + math.cos(math.pi * (epoch / anneal_epochs)))
 
-        for batch_idx, (batched_leaves, batched_masks, padding_mask, bias_indices) in enumerate(loader):
-            optimizer.zero_grad()
+        last_out, last_leaves, last_masks = None, None, None
+        batch_idx = 0
 
-            # Auto micro-batch OOM guard ONLY on extreme large-S/N buckets (zero overhead on normal batches)
-            cur_B = len(batched_leaves)
-            cur_S = padding_mask.size(1)
-            cur_N = int(bias_indices["spatial_nbr_idx"].size(1)) if "spatial_nbr_idx" in bias_indices else 0
-            n_chunks = 1
-            if bucket_batching and cur_B >= 16:
-                if cur_S > 320 or cur_N > 160:
-                    n_chunks = 4
-                elif cur_S > 280 or cur_N > 96:
-                    n_chunks = 2
-
-            if n_chunks == 1:
-                padding_mask_d = padding_mask.to(device)
-                bias_indices_d = {k: v.to(device) for k, v in bias_indices.items()}
-                with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
-                    out = model(batched_leaves, padding_mask_d, bias_indices=bias_indices_d)
-                    loss = model.compute_loss(
-                        out, batched_leaves, batched_masks,
-                        hl_gauss_weight_override=eff_hl_weight,
-                    )
-                scaler.scale(loss).backward()
-                batch_loss = loss.item()
-            else:
-                chunk_sz = (cur_B + n_chunks - 1) // n_chunks
+        if paired_sampler is not None:
+            loader_iter = iter(loader)
+            step_plan = list(paired_sampler.last_step_plan)
+            total_epoch_steps = len(step_plan)
+            for batch_idx, (n_mb, total_B) in enumerate(step_plan):
+                optimizer.zero_grad()
                 batch_loss = 0.0
-                for st in range(0, cur_B, chunk_sz):
-                    ed = min(st + chunk_sz, cur_B)
-                    w_frac = (ed - st) / float(cur_B)
-                    mb_leaves = batched_leaves[st:ed]
-                    mb_masks = batched_masks[st:ed]
-                    mb_pad = padding_mask[st:ed].to(device)
-                    mb_bias = {k: v[st:ed].to(device) for k, v in bias_indices.items()}
+                total_tok_sum = 0
+                for _ in range(n_mb):
+                    mb_leaves, mb_masks, mb_pad, mb_bias = next(loader_iter)
+                    w_frac = len(mb_leaves) / float(total_B)
+                    total_tok_sum += sum(len(l) for l in mb_leaves)
+                    mb_pad_d = mb_pad.to(device)
+                    mb_bias_d = {k: v.to(device) for k, v in mb_bias.items()}
                     with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
-                        out = model(mb_leaves, mb_pad, bias_indices=mb_bias)
+                        out = model(mb_leaves, mb_pad_d, bias_indices=mb_bias_d)
                         mb_loss = model.compute_loss(
                             out, mb_leaves, mb_masks,
                             hl_gauss_weight_override=eff_hl_weight,
                         )
                     scaler.scale(mb_loss * w_frac).backward()
                     batch_loss += mb_loss.item() * w_frac
+                    last_out, last_leaves, last_masks = out, mb_leaves, mb_masks
 
-            scaler.unscale_(optimizer)
-            grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-            scaler.step(optimizer)
-            scaler.update()
-            if ema is not None:
-                ema.update(model)
+                scaler.unscale_(optimizer)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                if ema is not None:
+                    ema.update(model)
 
-            epoch_loss += batch_loss
-            n_batches += 1
-            global_step += 1
+                epoch_loss += batch_loss
+                n_batches += 1
+                global_step += 1
 
-            if writer is not None:
-                writer.add_scalar(f"{stage_name}/batch_loss", batch_loss, global_step)
-                writer.add_scalar(f"{stage_name}/lr", optimizer.param_groups[0]["lr"], global_step)
-                writer.add_scalar(f"{stage_name}/grad_norm", grad_norm.item(), global_step)
+                if writer is not None:
+                    writer.add_scalar(f"{stage_name}/batch_loss", batch_loss, global_step)
+                    writer.add_scalar(f"{stage_name}/lr", optimizer.param_groups[0]["lr"], global_step)
+                    writer.add_scalar(f"{stage_name}/grad_norm", grad_norm.item(), global_step)
 
-            should_log_batch = (
-                log_every > 0
-                and (batch_idx == 0 or (batch_idx + 1) % log_every == 0 or batch_idx + 1 == len(loader))
-            )
-            if should_log_batch:
-                avg_tokens = sum(len(l) for l in batched_leaves) / len(batched_leaves)
-                lr_now = optimizer.param_groups[0]["lr"]
-                print(f"  [{time.strftime('%H:%M:%S')}] [{stage_name}] E{epoch+1:03d} "
-                      f"B{batch_idx:04d}/{len(loader)} "
-                      f"Loss={batch_loss:.6f} "
-                      f"tokens={avg_tokens:.0f} "
-                      f"lr={lr_now:.2e}")
-                      
-            scheduler.step()
+                should_log_batch = (
+                    log_every > 0
+                    and (batch_idx == 0 or (batch_idx + 1) % log_every == 0 or batch_idx + 1 == total_epoch_steps)
+                )
+                if should_log_batch:
+                    avg_tokens = total_tok_sum / max(1, total_B)
+                    lr_now = optimizer.param_groups[0]["lr"]
+                    print(f"  [{time.strftime('%H:%M:%S')}] [{stage_name}] E{epoch+1:03d} "
+                          f"B{batch_idx:04d}/{total_epoch_steps} "
+                          f"Loss={batch_loss:.6f} "
+                          f"tokens={avg_tokens:.0f} "
+                          f"lr={lr_now:.2e}")
+
+                scheduler.step()
+        else:
+            for batch_idx, (batched_leaves, batched_masks, padding_mask, bias_indices) in enumerate(loader):
+                optimizer.zero_grad()
+
+                # Auto micro-batch OOM guard ONLY on extreme large-S/N buckets (zero overhead on normal batches)
+                cur_B = len(batched_leaves)
+                cur_S = padding_mask.size(1)
+                cur_N = int(bias_indices["spatial_nbr_idx"].size(1)) if "spatial_nbr_idx" in bias_indices else 0
+                n_chunks = 1
+                if bucket_batching and cur_B >= 16:
+                    if cur_S > 320 or cur_N > 160:
+                        n_chunks = 4
+                    elif cur_S > 280 or cur_N > 96:
+                        n_chunks = 2
+
+                if n_chunks == 1:
+                    padding_mask_d = padding_mask.to(device)
+                    bias_indices_d = {k: v.to(device) for k, v in bias_indices.items()}
+                    with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                        out = model(batched_leaves, padding_mask_d, bias_indices=bias_indices_d)
+                        loss = model.compute_loss(
+                            out, batched_leaves, batched_masks,
+                            hl_gauss_weight_override=eff_hl_weight,
+                        )
+                    scaler.scale(loss).backward()
+                    batch_loss = loss.item()
+                    last_out, last_leaves, last_masks = out, batched_leaves, batched_masks
+                else:
+                    chunk_sz = (cur_B + n_chunks - 1) // n_chunks
+                    batch_loss = 0.0
+                    for st in range(0, cur_B, chunk_sz):
+                        ed = min(st + chunk_sz, cur_B)
+                        w_frac = (ed - st) / float(cur_B)
+                        mb_leaves = batched_leaves[st:ed]
+                        mb_masks = batched_masks[st:ed]
+                        mb_pad = padding_mask[st:ed].to(device)
+                        mb_bias = {k: v[st:ed].to(device) for k, v in bias_indices.items()}
+                        with torch.amp.autocast('cuda', dtype=amp_dtype, enabled=use_amp):
+                            out = model(mb_leaves, mb_pad, bias_indices=mb_bias)
+                            mb_loss = model.compute_loss(
+                                out, mb_leaves, mb_masks,
+                                hl_gauss_weight_override=eff_hl_weight,
+                            )
+                        scaler.scale(mb_loss * w_frac).backward()
+                        batch_loss += mb_loss.item() * w_frac
+                        last_out, last_leaves, last_masks = out, mb_leaves, mb_masks
+
+                scaler.unscale_(optimizer)
+                grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
+                scaler.step(optimizer)
+                scaler.update()
+                if ema is not None:
+                    ema.update(model)
+
+                epoch_loss += batch_loss
+                n_batches += 1
+                global_step += 1
+
+                if writer is not None:
+                    writer.add_scalar(f"{stage_name}/batch_loss", batch_loss, global_step)
+                    writer.add_scalar(f"{stage_name}/lr", optimizer.param_groups[0]["lr"], global_step)
+                    writer.add_scalar(f"{stage_name}/grad_norm", grad_norm.item(), global_step)
+
+                should_log_batch = (
+                    log_every > 0
+                    and (batch_idx == 0 or (batch_idx + 1) % log_every == 0 or batch_idx + 1 == len(loader))
+                )
+                if should_log_batch:
+                    avg_tokens = sum(len(l) for l in batched_leaves) / len(batched_leaves)
+                    lr_now = optimizer.param_groups[0]["lr"]
+                    print(f"  [{time.strftime('%H:%M:%S')}] [{stage_name}] E{epoch+1:03d} "
+                          f"B{batch_idx:04d}/{len(loader)} "
+                          f"Loss={batch_loss:.6f} "
+                          f"tokens={avg_tokens:.0f} "
+                          f"lr={lr_now:.2e}")
+
+                scheduler.step()
 
         epoch_time = time.time() - epoch_start
         avg_loss = epoch_loss / max(n_batches, 1)
@@ -714,8 +878,8 @@ def train_stage(
               f"Time={epoch_time:.1f}s"
               f"{mem_info}")
 
-        if sample_every > 0 and (epoch + 1) % sample_every == 0:
-            _log_sample_case(model, out, batched_leaves, batched_masks,
+        if sample_every > 0 and (epoch + 1) % sample_every == 0 and last_out is not None:
+            _log_sample_case(model, last_out, last_leaves, last_masks,
                              sample_idx=0, stage_name=stage_name,
                              epoch=epoch+1, batch_idx=batch_idx)
 
@@ -1112,6 +1276,8 @@ def main():
                         help="Keep test split 100%% blind during training; evaluate test ONCE at best_val epoch")
     parser.add_argument("--bucket-batching", action="store_true", default=False,
                         help="Group similar-length documents per batch to eliminate padding waste")
+    parser.add_argument("--paired-bucket-batching", action="store_true", default=False,
+                        help="Accumulate 4 length-quartile micro-batches per optimizer step (padding-free + i.i.d. gradients)")
     args = parser.parse_args()
     validate_matbench_args(args, parser)
     global _SKIP_PTH_SAVE
@@ -1557,6 +1723,7 @@ def main():
             eval_test=args.eval_test if is_matbench else True,
             eval_test_final_only=args.eval_test_final_only,
             bucket_batching=args.bucket_batching,
+            paired_bucket_batching=args.paired_bucket_batching,
             eval_metric=eval_metric,
             checkpoint_interval=args.checkpoint_interval,
             log_every=args.log_every,
