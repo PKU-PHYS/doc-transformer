@@ -53,13 +53,14 @@ class TestRegisterMaskAndBatching(unittest.TestCase):
         for d in docs:
             leaves = parser.parse(d, [], [], [], [])
             t_idx = next(i for i, lv in enumerate(leaves) if lv.path[-1] == "target")
-            leaves[t_idx].is_masked = True
+            leaves[t_idx].value_type = "mask"
             items.append((leaves, {t_idx: (float(leaves[t_idx].value), "number")}, {}))
 
         batched_leaves, _, pad_mask, bias_indices = collate_fn(items, max_tokens=64)
 
         with torch.no_grad():
             out_base = model(batched_leaves, pad_mask, bias_indices=bias_indices).clone()
+            self.assertIsNotNone(model._last_multi_mask_state)
             model.mask_query_offsets.data[1:].add_(10.0)
             out_pert = model(batched_leaves, pad_mask, bias_indices=bias_indices).clone()
 

@@ -48,6 +48,7 @@ class TokenEmbedding(nn.Module):
         else:
             self.val_out_norm = None
             self.path_out_norm = None
+        self.use_key_value_text = bool(getattr(config, "use_key_value_text", False))
 
     def forward(self, leaves: List[LeafNode], frozen_lm: FrozenLM) -> Tensor:
         """
@@ -66,8 +67,9 @@ class TokenEmbedding(nn.Module):
         
         for i, leaf in enumerate(leaves):
             if leaf.value_type == "string":
-                all_unique_texts.add(leaf.value)
-                str_values.append(leaf.value)
+                s_text = f"{leaf.path[-1]}: {leaf.value}" if (self.use_key_value_text and leaf.path) else leaf.value
+                all_unique_texts.add(s_text)
+                str_values.append(s_text)
                 str_indices.append(i)
             for p in leaf.path:
                 all_unique_texts.add(p)

@@ -148,6 +148,20 @@ class DecodeHead(nn.Module):
                 self.q_delta_b = None
                 self.q_mode_w = None
                 self.q_mode_b = None
+        elif config.numeric_loss == "tobit_l1":
+            # 通用左边界删失 Leaky-Tobit-L1（零新增参数，自动检测下界众数点质量）
+            self.quantile_m = 0
+            self.quantile_half = 0
+            self.quantile_beta = 5.0
+            self.q_delta_head = None
+            self.q_mode_head = None
+            self.q_delta_w = None
+            self.q_delta_b = None
+            self.q_mode_w = None
+            self.q_mode_b = None
+            self.register_buffer("mode_active", torch.tensor(False, dtype=torch.bool))
+            self.register_buffer("mode_value", torch.tensor(0.0, dtype=torch.float32))
+            self.register_buffer("mode_z", torch.tensor(0.0, dtype=torch.float32))
         else:
             self.quantile_m = 0
             self.quantile_half = 0
@@ -165,22 +179,24 @@ class DecodeHead(nn.Module):
             raise ValueError(f"target_scale must be positive, got {scale_f}")
         self.target_shift.fill_(float(shift))
         self.target_scale.fill_(scale_f)
-        if self.quantile_m > 0:
+        if hasattr(self, "mode_z"):
             self.mode_z.fill_((float(self.mode_value.item()) - float(shift)) / scale_f)
 
-    def set_target_mode(self, mode_value: float, mode_fraction: float) -> None:
+    def set_target_mode(self, mode_value: float, mode_fraction: float, is_lower_boundary: bool = True) -> None:
         """
-        根据训练集目标经验众数占比自动决定是否启用点质量混合栏栅（零领域硬编码）。
+        根据训练集目标经验众数占比自动决定是否启用点质量混合栏栅 / 左边界删失（零领域硬编码）。
         """
-        if self.quantile_m <= 0:
+        if not hasattr(self, "mode_active"):
             return
         active = bool(float(mode_fraction) >= float(self.config.quantile_mode_threshold))
+        if self.config.numeric_loss == "tobit_l1":
+            active = active and bool(is_lower_boundary)
         self.mode_active.fill_(active)
         self.mode_value.fill_(float(mode_value))
         scale_f = max(float(self.target_scale.item()), 1e-12)
         shift_f = float(self.target_shift.item())
         self.mode_z.fill_((float(mode_value) - shift_f) / scale_f)
-        if active and 0.0 < float(mode_fraction) < 1.0:
+        if self.quantile_m > 0 and active and 0.0 < float(mode_fraction) < 1.0:
             prior_logit = math.log(float(mode_fraction) / (1.0 - float(mode_fraction)))
             with torch.no_grad():
                 if self.q_mode_b is not None:
@@ -283,8 +299,13 @@ class DecodeHead(nn.Module):
             return out
 
     def predict_number_multiquery(self, x_mk: Tensor) -> Tensor:
-        """返回 K 个全深度独立查询头在物理空间的集成均值预测 (N,) (FP32)。"""
-        z_hat = self.predict_number_normalized_multiquery(x_mk).mean(dim=-1)
+        """返回 K 个全深度独立查询头在物理空间的集成预测 (N,) (FP32)。"""
+        z_k = self.predict_number_normalized_multiquery(x_mk)
+        if self.config.numeric_loss == "tobit_l1" and bool(self.mode_active.item()):
+            # Median across K queries before clamping avoids Jensen positive smearing on boundary mode
+            z_hat = torch.maximum(z_k.median(dim=-1).values, self.mode_z.float())
+        else:
+            z_hat = z_k.mean(dim=-1)
         return self.target_shift.float() + self.target_scale.float() * z_hat
 
     def predict_number(self, x_mask: Tensor) -> Tensor:
@@ -293,6 +314,8 @@ class DecodeHead(nn.Module):
         返回原物理空间预测值 y_hat: (N_mask,) (FP32)
         """
         z_hat = self.predict_number_normalized(x_mask)
+        if self.config.numeric_loss == "tobit_l1" and bool(self.mode_active.item()):
+            z_hat = torch.maximum(z_hat, self.mode_z.float())
         return self.target_shift.float() + self.target_scale.float() * z_hat
 
     def predict_boolean(self, x_mask: Tensor) -> Tensor:

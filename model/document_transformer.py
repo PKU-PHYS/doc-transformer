@@ -31,9 +31,13 @@ class DocumentTransformer(nn.Module):
         """设置训练集目标分布仿射标定参数 (shift, scale)。"""
         self.decode_head.set_target_scaler(shift=shift, scale=scale)
 
-    def set_target_mode(self, mode_value: float, mode_fraction: float) -> None:
-        """设置训练集经验众数统计量（仅用于 quantile_crps 自动众数栏栅，严格无验证/测试泄露）。"""
-        self.decode_head.set_target_mode(mode_value=mode_value, mode_fraction=mode_fraction)
+    def set_target_mode(self, mode_value: float, mode_fraction: float, is_lower_boundary: bool = True) -> None:
+        """设置训练集经验众数统计量（用于 quantile_crps / tobit_l1 自动众数机制，严格无验证/测试泄露）。"""
+        self.decode_head.set_target_mode(
+            mode_value=mode_value,
+            mode_fraction=mode_fraction,
+            is_lower_boundary=is_lower_boundary,
+        )
 
     def set_hl_gauss_bounds(self, u_min: float, u_max: float) -> None:
         """设置辅助 HL-Gauss 分桶边界（asinh(z) 空间，仅训练集拟合）。"""
@@ -231,41 +235,45 @@ class DocumentTransformer(nn.Module):
                 losses.append(num_loss)
                 loss_weights.append(len(num_reprs))
 
-            elif self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1"):
+            elif self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "tobit_l1"):
                 shift = self.decode_head.target_shift.float()
                 scale_iqr = self.decode_head.target_scale.float()
                 z_true = (targets_t - shift) / scale_iqr
 
-                if mk_reprs is not None and self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1"):
+                def _tobit_or_smooth_l1(z_pred: Tensor, z_tgt: Tensor, is_mode_mask: Optional[Tensor]) -> Tensor:
+                    if self.config.numeric_loss == "tobit_l1" and is_mode_mask is not None:
+                        z_mode = self.decode_head.mode_z.float()
+                        z_eff_mode = torch.maximum(z_pred, z_mode)
+                        z_eff_nonmode = z_mode + F.leaky_relu(z_pred - z_mode, negative_slope=0.05)
+                        z_eff = torch.where(is_mode_mask, z_eff_mode, z_eff_nonmode)
+                        return F.smooth_l1_loss(
+                            z_eff, z_tgt, beta=self.config.iqr_smooth_beta, reduction="none"
+                        )
+                    if self.config.numeric_loss == "iqr_l1":
+                        return F.l1_loss(z_pred, z_tgt, reduction="none")
+                    return F.smooth_l1_loss(
+                        z_pred, z_tgt, beta=self.config.iqr_smooth_beta, reduction="none"
+                    )
+
+                tobit_is_mode = None
+                if self.config.numeric_loss == "tobit_l1" and bool(self.decode_head.mode_active.item()):
+                    tobit_is_mode = (targets_t - self.decode_head.mode_value.float()).abs() <= 1e-6
+
+                if mk_reprs is not None and self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "tobit_l1"):
                     # Full-depth Multi-Query [MASK]_K: independent loss per member across all L layers
                     z_preds_k = self.decode_head.predict_number_normalized_multiquery(mk_reprs)  # (N, K)
                     z_true_k = z_true.unsqueeze(-1).expand_as(z_preds_k)
-                    if self.config.numeric_loss == "iqr_l1":
-                        per_sample = F.l1_loss(z_preds_k, z_true_k, reduction="none")
-                    else:
-                        per_sample = F.smooth_l1_loss(
-                            z_preds_k, z_true_k, beta=self.config.iqr_smooth_beta, reduction="none"
-                        )
-                    num_loss = per_sample.mean()
-                elif self.config.decode_head_type == "tabm" and self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1"):
+                    is_m_k = tobit_is_mode.unsqueeze(-1).expand_as(z_preds_k) if tobit_is_mode is not None else None
+                    num_loss = _tobit_or_smooth_l1(z_preds_k, z_true_k, is_m_k).mean()
+                elif self.config.decode_head_type == "tabm" and self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "tobit_l1"):
                     # TabM (ICLR 2025): independent loss per implicit ensemble member, NEVER loss-of-mean
                     z_preds_k = self.decode_head.predict_number_normalized_multi(num_reprs_t)  # (N, K)
                     z_true_k = z_true.unsqueeze(-1).expand_as(z_preds_k)
-                    if self.config.numeric_loss == "iqr_l1":
-                        per_sample = F.l1_loss(z_preds_k, z_true_k, reduction="none")
-                    else:
-                        per_sample = F.smooth_l1_loss(
-                            z_preds_k, z_true_k, beta=self.config.iqr_smooth_beta, reduction="none"
-                        )
-                    num_loss = per_sample.mean()
-                elif self.config.numeric_loss == "iqr_l1":
+                    is_m_k = tobit_is_mode.unsqueeze(-1).expand_as(z_preds_k) if tobit_is_mode is not None else None
+                    num_loss = _tobit_or_smooth_l1(z_preds_k, z_true_k, is_m_k).mean()
+                elif self.config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "tobit_l1"):
                     z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
-                    num_loss = F.l1_loss(z_preds, z_true, reduction="mean")
-                elif self.config.numeric_loss == "iqr_smooth_l1":
-                    z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
-                    num_loss = F.smooth_l1_loss(
-                        z_preds, z_true, beta=self.config.iqr_smooth_beta, reduction="mean"
-                    )
+                    num_loss = _tobit_or_smooth_l1(z_preds, z_true, tobit_is_mode).mean()
                 else:
                     z_preds = self.decode_head.predict_number_normalized(num_reprs_t)
                     log_sigma = self.decode_head.predict_log_sigma(num_reprs_t)

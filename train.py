@@ -1211,6 +1211,9 @@ def main():
     parser.add_argument("--use-mlp-text-proj", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable 2-layer MLP text projection on FrozenLM embeddings")
+    parser.add_argument("--use-key-value-text", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Prefix string leaves with their JSON key ('key: value') before FrozenLM encoding")
     parser.add_argument("--use-countsketch-text", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable zero-init open-vocab CountSketch string ID residual encoder")
@@ -1246,7 +1249,7 @@ def main():
     parser.add_argument("--loss-compression-scale", type=float, default=None,
                         help="Override ModelConfig.loss_compression_scale")
     parser.add_argument("--numeric-loss", type=str, default=None,
-                        choices=["huber", "l1", "iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps"],
+                        choices=["huber", "l1", "iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps", "tobit_l1"],
                         help="Override ModelConfig.numeric_loss")
     parser.add_argument("--iqr-smooth-beta", type=float, default=None,
                         help="Override ModelConfig.iqr_smooth_beta (for iqr_smooth_l1 / quantile_crps)")
@@ -1398,6 +1401,8 @@ def main():
         model_config.use_plr_numeric = args.use_plr_numeric
     if args.use_mlp_text_proj is not None:
         model_config.use_mlp_text_proj = args.use_mlp_text_proj
+    if args.use_key_value_text is not None:
+        model_config.use_key_value_text = args.use_key_value_text
     if args.use_countsketch_text is not None:
         model_config.use_countsketch_text = args.use_countsketch_text
     if args.use_balanced_emb_norm is not None:
@@ -1696,24 +1701,27 @@ def main():
                 max_tokens=model_config.max_tokens,
             )
 
-        if stage_idx == 0 and model_config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps") and not args.resume:
+        if stage_idx == 0 and model_config.numeric_loss in ("iqr_l1", "iqr_smooth_l1", "iqr_robust_l1", "quantile_crps", "tobit_l1") and not args.resume:
             med, iqr, n_fit = fit_train_iqr_scaler(dataset)
             model.set_target_scaler(shift=med, scale=iqr)
             print(f"  📏 Train-IQR target scaler (train-only, N={n_fit}): "
                   f"median={med:.6f}, iqr={iqr:.6f}")
             run_metadata["target_scaler"] = {"median": med, "iqr": iqr, "n_train": n_fit}
-            if model_config.numeric_loss == "quantile_crps":
+            if model_config.numeric_loss in ("quantile_crps", "tobit_l1"):
                 mode_val, mode_frac = fit_train_empirical_mode(dataset)
-                model.set_target_mode(mode_val, mode_frac)
+                vals_tr = _extract_train_numeric_targets(dataset)
+                is_lb = bool(vals_tr and mode_val <= min(vals_tr) + 1e-6)
+                model.set_target_mode(mode_val, mode_frac, is_lower_boundary=is_lb)
                 mode_active = bool(model.decode_head.mode_active.item())
                 print(
-                    f"  🎯 Train-only empirical mode (M={model_config.quantile_num_levels} quantiles): "
-                    f"mode={mode_val:.6f}, mass={100.0*mode_frac:.2f}% -> hurdle_active={mode_active}"
+                    f"  🎯 Train-only empirical mode ({model_config.numeric_loss}): "
+                    f"mode={mode_val:.6f}, mass={100.0*mode_frac:.2f}%, lower_bound={is_lb} -> active={mode_active}"
                 )
                 run_metadata["target_mode"] = {
                     "mode_value": mode_val,
                     "mode_fraction": mode_frac,
-                    "hurdle_active": mode_active,
+                    "is_lower_boundary": is_lb,
+                    "mode_active": mode_active,
                 }
             if model_config.hl_gauss_weight > 0.0:
                 u_min, u_max = fit_train_hl_gauss_bounds(dataset, med, iqr)
