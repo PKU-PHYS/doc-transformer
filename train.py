@@ -506,13 +506,19 @@ def train_stage(
     # 这是主动选定的工作点（让零初始化的注意力偏置赶在 backbone 锁死前建立），挂在编码器
     # 角色上而非单个信号，保持 schema-agnostic。bias_encoder 同时免 weight decay。
     bias_params, no_decay_params, decay_params, muon_params = [], [], [], []
+    spatial_decay_params, spatial_no_decay_params = [], []
     use_muon = (train_config.optimizer == "muon")
+    spatial_lr = train_config.spatial_lr
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "bias_encoder" in name or "pair_to_biases" in name or "edge_to_bias" in name or "dynamic_bias_projs" in name or "reg_to_" in name or "tok_to_reg" in name:
-            bias_params.append(p)
-        elif (
+        is_spatial_mixer = (
+            ".multipole_mixer." in name
+            or ".geo_mixer." in name
+            or "multipole_radial_encoder" in name
+            or "mp_u_readout_" in name
+        )
+        is_no_decay = (
             p.ndim <= 1
             or name.endswith(".h0")
             or name.endswith(".register_tokens")
@@ -521,13 +527,20 @@ def train_stage(
             or "depth_mixers" in name
             or ".b_res" in name
             or ".lambda_" in name
-        ):
+        )
+        if "bias_encoder" in name or "pair_to_biases" in name or "edge_to_bias" in name or "dynamic_bias_projs" in name or "reg_to_" in name or "tok_to_reg" in name:
+            bias_params.append(p)
+        elif spatial_lr is not None and is_spatial_mixer:
+            if is_no_decay:
+                spatial_no_decay_params.append(p)
+            else:
+                spatial_decay_params.append(p)
+        elif is_no_decay:
             no_decay_params.append(p)
         elif (
             use_muon
             and p.ndim == 2
-            and ".multipole_mixer." not in name
-            and ".geo_mixer." not in name
+            and not is_spatial_mixer
             and (
                 name.startswith("transformer.layers.")
                 or name.startswith("transformer.encoder.")
@@ -541,6 +554,20 @@ def train_stage(
         {"params": decay_params, "weight_decay": train_config.weight_decay, "lr": train_config.lr, "use_muon": False},
         {"params": no_decay_params, "weight_decay": 0.0, "lr": train_config.lr, "use_muon": False},
     ]
+    if spatial_decay_params:
+        param_groups.append({
+            "params": spatial_decay_params,
+            "weight_decay": train_config.weight_decay,
+            "lr": spatial_lr,
+            "use_muon": False,
+        })
+    if spatial_no_decay_params:
+        param_groups.append({
+            "params": spatial_no_decay_params,
+            "weight_decay": 0.0,
+            "lr": spatial_lr,
+            "use_muon": False,
+        })
     if muon_params:
         param_groups.append({
             "params": muon_params,
@@ -557,7 +584,12 @@ def train_stage(
         })
     if use_muon:
         optimizer = HybridMuonAdamW(param_groups, lr=train_config.lr, betas=train_config.betas)
-        print(f"  🚀 Optimizer: HybridMuonAdamW (muon_tensors={len(muon_params)}, muon_lr={train_config.muon_lr:.2e}, adam_lr={train_config.lr:.2e})")
+        sp_info = (
+            f", spatial_tensors={len(spatial_decay_params) + len(spatial_no_decay_params)}, spatial_lr={spatial_lr:.2e}"
+            if spatial_lr is not None
+            else ""
+        )
+        print(f"  🚀 Optimizer: HybridMuonAdamW (muon_tensors={len(muon_params)}, muon_lr={train_config.muon_lr:.2e}, adam_lr={train_config.lr:.2e}{sp_info})")
     else:
         optimizer = AdamW(param_groups, lr=train_config.lr, betas=train_config.betas)
 
@@ -1192,6 +1224,13 @@ def main():
     parser.add_argument("--spatial-global-readout", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable supercell-invariant smooth LSE global equilibration state u feedback to nodes & document readout")
+    parser.add_argument("--spatial-qeq", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable differentiable charge-neutral Latent-QEq equilibration inside MultipoleEdgeMixerLayer")
+    parser.add_argument("--spatial-qeq-channels", type=int, default=None,
+                        help="Number of latent charge channels for --spatial-qeq (default 12)")
+    parser.add_argument("--spatial-lr", type=float, default=None,
+                        help="Dedicated AdamW learning rate for spatial mixer parameters (decoupled from lr and bias_lr)")
     parser.add_argument("--multi-mask-k", type=int, default=None,
                         help="Full-depth mutually-masked Multi-Query [MASK]_K implicit ensemble count (1=off)")
     parser.add_argument("--use-pairformer", action=argparse.BooleanOptionalAction,
@@ -1385,6 +1424,12 @@ def main():
         model_config.spatial_center_gate = args.spatial_center_gate
     if args.spatial_global_readout is not None:
         model_config.spatial_global_readout = args.spatial_global_readout
+    if args.spatial_qeq is not None:
+        model_config.spatial_qeq = args.spatial_qeq
+    if args.spatial_qeq_channels is not None:
+        model_config.spatial_qeq_channels = args.spatial_qeq_channels
+    if args.spatial_lr is not None:
+        train_config.spatial_lr = args.spatial_lr
     if args.multi_mask_k is not None:
         model_config.multi_mask_k = args.multi_mask_k
     if args.use_pairformer is not None:

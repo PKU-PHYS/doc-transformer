@@ -1717,6 +1717,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         dropout: float = 0.0,
         center_gate: bool = False,
         global_readout: bool = False,
+        use_qeq: bool = False,
+        qeq_channels: int = 12,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1728,6 +1730,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.center_gate = bool(center_gate)
         self.global_readout = bool(global_readout)
+        self.use_qeq = bool(use_qeq)
+        self.qeq_channels = int(qeq_channels)
 
         # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
         self.register_buffer(
@@ -1791,6 +1795,18 @@ class MultipoleEdgeMixerLayer(nn.Module):
         else:
             self.u_to_node = None
 
+        if self.use_qeq:
+            # Closed-form charge-neutral Latent-QEq equilibration (strictly FP32, O(N) + O(NK), zero-init)
+            self.qeq_chi_j = nn.Linear(d_geo, 2 * self.qeq_channels)
+            self.qeq_node_proj = nn.Linear(3 * self.qeq_channels, d_geo, bias=False)
+            self.qeq_u_proj = nn.Linear(5 * self.qeq_channels, d_model, bias=False)
+            nn.init.zeros_(self.qeq_node_proj.weight)
+            nn.init.zeros_(self.qeq_u_proj.weight)
+        else:
+            self.qeq_chi_j = None
+            self.qeq_node_proj = None
+            self.qeq_u_proj = None
+
         # Batched on-site O(N) multipole invariants (4 orders x 12 x 12, bias-free -> exact O(3))
         scale = 1.0 / math.sqrt(float(self.c_l))
         self.m_U_weight = nn.Parameter(torch.empty(4, self.c_l, self.c_l).uniform_(-scale, scale))
@@ -1833,7 +1849,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
             has_ent_f,
             ent_count,
             ent_valid,
-        ) = geo_ctx
+        ) = geo_ctx[:9]
+        nbr_dist = geo_ctx[9] if len(geo_ctx) > 9 else None
         B, S, D = x_tok.shape
         N, K = nbr_idx.shape[1], nbr_idx.shape[2]
         in_dtype = x_tok.dtype
@@ -1886,6 +1903,51 @@ class MultipoleEdgeMixerLayer(nn.Module):
         gather_src = torch.cat([s, s_k, s_v], dim=-1)  # (B, N, d_geo + 2*d_edge)
         g_nbr = gather_src[b_idx, flat_nbr].view(B, N, K, self.d_geo + 2 * self.d_edge)
         s_nbr, s_k_nbr, s_v_nbr = torch.split(g_nbr, [self.d_geo, self.d_edge, self.d_edge], dim=-1)
+
+        # 3b. Differentiable Charge-Neutral Latent-QEq (strictly FP32, exact sum(q)=0, supercell-invariant)
+        qeq_node = None
+        if self.qeq_chi_j is not None:
+            with torch.amp.autocast(device_type=x_tok.device.type, enabled=False):
+                chi_raw, j_raw = self.qeq_chi_j(s).float().chunk(2, dim=-1)
+                chi = 4.0 * torch.tanh(chi_raw)
+                hardness = 0.5 + F.softplus(j_raw)  # >= 0.5 -> 1/J <= 2.0
+                inv_j = (1.0 / hardness) * ev_f
+                inv_j_sum = inv_j.sum(dim=1, keepdim=True).clamp(min=1e-6)
+                mu = (chi * inv_j).sum(dim=1, keepdim=True) / inv_j_sum  # (B, 1, C_q) Fermi level
+                q = (mu - chi) * inv_j  # (B, N, C_q), exact sum_i q_i == 0
+
+                if nbr_dist is not None:
+                    r_safe = nbr_dist.float().clamp(min=0.25)
+                    q_nbr = q[b_idx, flat_nbr].view(B, N, K, self.qeq_channels)
+                    kernel = (
+                        (torch.special.erfc(0.45 * r_safe) / r_safe)
+                        * envelope.float().squeeze(-1)
+                        * nbr_mask.float()
+                    )
+                    phi = (q_nbr * kernel.unsqueeze(-1)).sum(dim=2) * ev_f
+                else:
+                    phi = torch.zeros_like(q)
+
+                energy = 0.5 * q * phi
+                phi_c = torch.asinh(phi)
+                e_c = torch.asinh(energy)
+
+                # Strictly supercell-invariant global summaries -> u_next before u_to_edge_film
+                mu_g = mu.squeeze(1) * has_any_ent
+                q_rms = torch.sqrt(((q * q) * ev_f).sum(dim=1) / n_valid + 1e-6) * has_any_ent
+                e_mean = (e_c * ev_f).sum(dim=1) / n_valid
+                tau_q = 2.0
+                log_n_q = torch.log(n_valid)
+                phi_pos = (phi_c * tau_q).masked_fill(~ent_valid.unsqueeze(-1), -1e4)
+                phi_lse_pos = ((torch.logsumexp(phi_pos, dim=1) - log_n_q) / tau_q) * has_any_ent
+                phi_neg = (-phi_c * tau_q).masked_fill(~ent_valid.unsqueeze(-1), -1e4)
+                phi_lse_neg = (-(torch.logsumexp(phi_neg, dim=1) - log_n_q) / tau_q) * has_any_ent
+                qeq_u_in = torch.cat([mu_g, q_rms, e_mean, phi_lse_pos, phi_lse_neg], dim=-1)
+                qeq_node_in = torch.cat([q, phi_c, e_c], dim=-1)
+
+            qeq_u_delta = self.drop(self.qeq_u_proj(qeq_u_in.to(dtype)))
+            u_next = u_next + qeq_u_delta * has_any_ent.to(dtype)
+            qeq_node = self.drop(self.qeq_node_proj(qeq_node_in.to(dtype))) * ev_f.to(dtype)
 
         # 2-layer continuous radial filter (un-enveloped here; smooth envelope applied ONCE at aggregation!)
         nbr_mask_f = nbr_mask.to(dtype).unsqueeze(-1)  # (B, N, K, 1) exact 0/1 mask for invalid edges
@@ -1987,6 +2049,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         node_in = torch.cat([agg_sum, agg_attn, agg_max, onsite_norm, onsite_dot], dim=-1)
         s_delta = self.drop(self.node_fuse(node_in))
         node_sum = s + agg_sum + s_delta
+        if qeq_node is not None:
+            node_sum = node_sum + qeq_node
         if self.u_to_node is not None:
             node_sum = node_sum + self.drop(self.u_to_node(self.u_norm(u_next))).unsqueeze(1)
         # Direct linear continuous-filter skip (s + agg_sum) + multipole/attention correction s_delta

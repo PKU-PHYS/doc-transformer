@@ -265,6 +265,8 @@ class ModernDocEncoderLayer(nn.Module):
         geo_rad_dim: int = GEO_MIXER_RAD_DIM,
         geo_center_gate: bool = False,
         geo_global_readout: bool = False,
+        geo_use_qeq: bool = False,
+        geo_qeq_channels: int = 12,
         layer_idx: int = 0,
         drop_path: float = 0.0,
     ):
@@ -347,6 +349,8 @@ class ModernDocEncoderLayer(nn.Module):
                 dropout=dropout,
                 center_gate=geo_center_gate,
                 global_readout=geo_global_readout,
+                use_qeq=geo_use_qeq,
+                qeq_channels=geo_qeq_channels,
             )
             self.geo_mixer = None
             self.drop_path_geo = DropPath(drop_path)
@@ -717,6 +721,8 @@ class GlobalTransformer(nn.Module):
                     geo_rad_dim=mp_rad_dim,
                     geo_center_gate=config.spatial_center_gate,
                     geo_global_readout=config.spatial_global_readout,
+                    geo_use_qeq=config.spatial_qeq,
+                    geo_qeq_channels=config.spatial_qeq_channels,
                     layer_idx=i,
                     drop_path=dpr[i],
                 )
@@ -1071,6 +1077,9 @@ class GlobalTransformer(nn.Module):
                         ent_count_raw.scatter_add_(1, safe_id_m.unsqueeze(-1), has_ent_f_m)
                         ent_valid_m = ent_count_raw.squeeze(-1) > 0.5  # (B, N_m) bool
                         ent_count_m = ent_count_raw.clamp(min=1.0)
+                        nbr_dist_m = torch.linalg.norm(
+                            bias_indices["spatial_nbr_vec"].float(), dim=-1
+                        )  # (B, N_m, K_m) fp32
                         mp_ctx = (
                             nbr_idx_m,
                             nbr_mask_m,
@@ -1081,6 +1090,7 @@ class GlobalTransformer(nn.Module):
                             has_ent_f_m,
                             ent_count_m,
                             ent_valid_m,
+                            nbr_dist_m,
                         )
                         mp_e_state = torch.zeros(
                             B, N_m, K_m, self.geo_d_edge, device=x.device, dtype=x.dtype

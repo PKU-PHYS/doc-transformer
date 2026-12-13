@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 
 
 @dataclass
@@ -84,6 +85,9 @@ class ModelConfig:
     spatial_radial_mode: str = "cosine"
     spatial_center_gate: bool = False
     spatial_global_readout: bool = False
+    # Differentiable charge-neutral Latent-QEq equilibration inside MultipoleEdgeMixerLayer
+    spatial_qeq: bool = False
+    spatial_qeq_channels: int = 12
     # Native Full-Depth Multi-Query [MASK]_1..[MASK]_K Implicit Ensembling ("Attention-Level TabM", 1=off)
     multi_mask_k: int = 1
     # Document Pairformer (AlphaFold3 启发): 轻量级动态 Pair 表征 (B,S,S,pair_dim) + 外积更新 + 三角乘法
@@ -171,6 +175,7 @@ class ModelConfig:
 class TrainConfig:
     batch_size: int = 160
     lr: float = 1e-4            # AdamW 学习率
+    spatial_lr: Optional[float] = None  # 独立空间几何分支 AdamW 学习率（None 时沿用 lr，不放大 bias_lr）
     weight_decay: float = 0.01  # AdamW 权重衰减
     betas: tuple = (0.9, 0.95)  # AdamW 动量参数 (β1, β2)
     # 优化器选择: "adamw" 或 "muon" (Transformer 2D 权重用 Muon, 其余参数用 AdamW)
