@@ -177,6 +177,26 @@ class TestSpatialQEq(unittest.TestCase):
         for t in (d1, e1, m1, u1):
             self.assertTrue(torch.isfinite(t).all().item())
 
+    def test_bfloat16_autocast_compatibility(self):
+        torch.manual_seed(11)
+        D, d_geo, d_edge, N, K = 32, 32, 16, 4, 3
+        x_tok, _, _, _, ctx = _build_synthetic_ctx(N=N, K=K, D=D, seed=6)
+        layer = MultipoleEdgeMixerLayer(
+            d_model=D, d_geo=d_geo, d_edge=d_edge, rad_dim=36,
+            center_gate=True, global_readout=True, use_qeq=True, qeq_channels=12,
+        ).eval()
+        with torch.no_grad(), torch.amp.autocast("cpu", dtype=torch.bfloat16):
+            d1, e1, m1, u1 = layer(
+                x_tok,
+                torch.zeros(1, N, K, d_edge),
+                torch.zeros(1, N, 4, MULTIPOLE_MAX_M, MULTIPOLE_C),
+                torch.zeros(1, D),
+                ctx,
+                layer_idx=0,
+            )
+        for t in (d1, e1, m1, u1):
+            self.assertTrue(torch.isfinite(t).all().item())
+
 
 if __name__ == "__main__":
     unittest.main()

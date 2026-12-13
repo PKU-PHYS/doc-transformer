@@ -1908,7 +1908,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         qeq_node = None
         if self.qeq_chi_j is not None:
             with torch.amp.autocast(device_type=x_tok.device.type, enabled=False):
-                chi_raw, j_raw = self.qeq_chi_j(s).float().chunk(2, dim=-1)
+                chi_raw, j_raw = self.qeq_chi_j(s.float()).chunk(2, dim=-1)
                 chi = 4.0 * torch.tanh(chi_raw)
                 hardness = 0.5 + F.softplus(j_raw)  # >= 0.5 -> 1/J <= 2.0
                 inv_j = (1.0 / hardness) * ev_f
