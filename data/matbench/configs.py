@@ -133,7 +133,7 @@ _MATBENCH_OPTIONS = [
     ("--max-spatial-sites", {"type": int, "default": None,
                              "help": "[Matbench] Max primitive-cell spatial sites retained before kNN (default 48; e.g. 128 for zero-hole large cells)"},
      "max_spatial_sites"),
-    ("--spatial-precompute", {"type": str, "default": None, "choices": ["all", "knn"],
+    ("--spatial-precompute", {"type": str, "default": None, "choices": ["all", "knn", "knn_cell"],
                               "help": "[Matbench] Spatial precompute mode: 'all' (pair+knn+dual) or 'knn' (fast real-space kNN only for geo_mixer/multipole)"},
      "spatial_precompute"),
 ]

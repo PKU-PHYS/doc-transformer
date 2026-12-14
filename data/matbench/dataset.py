@@ -75,11 +75,13 @@ class MatbenchDataset(Dataset):
             self._raw_spatial_feats = []
             self._raw_spatial_knn = []
             self._raw_spatial_dual = []
+            self._raw_spatial_cell = []
 
             for i, doc in enumerate(docs):
                 sp_feats = doc.get("_spatial_pair_feats") if isinstance(doc, dict) else None
                 sp_knn = doc.get("_spatial_knn") if isinstance(doc, dict) else None
                 sp_dual = doc.get("_spatial_dual_feats") if isinstance(doc, dict) else None
+                sp_cell = doc.get("_spatial_cell") if isinstance(doc, dict) else None
                 if isinstance(doc, dict) and any(k.startswith("_spatial") for k in doc):
                     parse_doc = {k: v for k, v in doc.items() if not k.startswith("_spatial")}
                 else:
@@ -147,6 +149,7 @@ class MatbenchDataset(Dataset):
                 self._raw_spatial_feats.append(sp_feats)
                 self._raw_spatial_knn.append(sp_knn)
                 self._raw_spatial_dual.append(sp_dual)
+                self._raw_spatial_cell.append(sp_cell)
 
                 if (i + 1) % 10000 == 0:
                     print(f"      ... {i+1}/{len(docs)} parsed")
@@ -158,6 +161,7 @@ class MatbenchDataset(Dataset):
             self._raw_spatial_feats = None
             self._raw_spatial_knn = None
             self._raw_spatial_dual = None
+            self._raw_spatial_cell = None
 
             # ── 保存缓存 ──
             if cache_path:
@@ -185,10 +189,12 @@ class MatbenchDataset(Dataset):
         raw_sp = getattr(self, "_raw_spatial_feats", None)
         raw_knn = getattr(self, "_raw_spatial_knn", None)
         raw_dual = getattr(self, "_raw_spatial_dual", None)
+        raw_cell = getattr(self, "_raw_spatial_cell", None)
         has_any_pair = raw_sp is not None and any(x is not None for x in raw_sp)
         has_any_knn = raw_knn is not None and any(x is not None for x in raw_knn)
         has_any_dual = raw_dual is not None and any(x is not None for x in raw_dual)
-        has_any_spatial = has_any_pair or has_any_knn or has_any_dual
+        has_any_cell = raw_cell is not None and any(x is not None for x in raw_cell)
+        has_any_spatial = has_any_pair or has_any_knn or has_any_dual or has_any_cell
         from model.spatial import SPATIAL_FEAT_DIM, DUAL_PAIR_DIM
 
         k_nbr_default = 24
@@ -247,6 +253,13 @@ class MatbenchDataset(Dataset):
                         sb["spatial_nbr_idx"] = torch.zeros((0, k_nbr_default), dtype=torch.int16)
                         sb["spatial_nbr_vec"] = torch.zeros((0, k_nbr_default, 3), dtype=torch.float16)
                         sb["spatial_nbr_mask"] = torch.zeros((0, k_nbr_default), dtype=torch.bool)
+                if has_any_cell:
+                    sp_cell = raw_cell[i] if (raw_cell is not None and i < len(raw_cell)) else None
+                    if sp_cell is not None and sp_cell[0].size(0) > 0:
+                        sb["spatial_frac_coords"], sb["spatial_lattice"] = sp_cell
+                    else:
+                        sb["spatial_frac_coords"] = torch.zeros((0, 3), dtype=torch.float32)
+                        sb["spatial_lattice"] = torch.zeros((3, 3), dtype=torch.float32)
                 sb["leaf_entity_id"] = leaf_ent
             self._all_structural_bias.append(sb)
             if (i + 1) % 10000 == 0:

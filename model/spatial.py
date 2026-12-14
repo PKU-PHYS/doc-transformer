@@ -1694,6 +1694,84 @@ class MultipoleRadialEncoder(GeoRadialBasisEncoder):
         return rad_feats.to(target_dtype), Y_pad.to(target_dtype), envelope.to(target_dtype)
 
 
+_SPLIT_EWALD_H_CACHE: dict = {}
+
+
+def _get_half_space_hkl_grid(device: torch.device, max_h: int = 7) -> Tensor:
+    """Return canonical half-space integer Miller grid (M, 3) fp32 excluding (0,0,0)."""
+    key = (device, max_h)
+    grid = _SPLIT_EWALD_H_CACHE.get(key)
+    if grid is not None:
+        return grid
+    rng = torch.arange(-max_h, max_h + 1, dtype=torch.int32)
+    h, k, l = torch.meshgrid(rng, rng, rng, indexing="ij")
+    mask = (h > 0) | ((h == 0) & (k > 0)) | ((h == 0) & (k == 0) & (l > 0))
+    grid = torch.stack([h[mask], k[mask], l[mask]], dim=-1).to(device=device, dtype=torch.float32)
+    _SPLIT_EWALD_H_CACHE[key] = grid
+    return grid
+
+
+def precompute_split_ewald_context(
+    frac_coords: Tensor,
+    lattice: Tensor,
+    ent_valid: Tensor,
+    eta: float = 0.45,
+    k_cut: float = 2.8,
+    max_k: int = 256,
+) -> Tuple[Tensor, Tensor, Tensor, Tensor]:
+    """
+    Precompute FP32 reciprocal-space Split-Ewald basis ONCE before Layer 0.
+
+    Strictly O(3)-invariant and supercell-replication-invariant (fixed physical eta & k_cut).
+    Zero heavy CPU precomputation; operates directly on raw (frac_coords, lattice).
+
+    Returns:
+        (c_phi, s_phi, w_k, has_lattice):
+          c_phi, s_phi: (B, N, M_max) fp32
+          w_k:          (B, M_max) fp32
+          has_lattice:  (B,) bool
+    """
+    device = frac_coords.device
+    with torch.amp.autocast(device_type=device.type, enabled=False):
+        B, N, _ = frac_coords.shape
+        fc_f = frac_coords.float()
+        lat_f = lattice.float()
+        ev_f = ent_valid.float().unsqueeze(-1)  # (B, N, 1)
+
+        vol = torch.abs(torch.linalg.det(lat_f))  # (B,)
+        has_lattice = vol > 1e-6
+        eye = torch.eye(3, device=device, dtype=torch.float32).unsqueeze(0).expand(B, 3, 3)
+        lat_safe = torch.where(has_lattice.view(B, 1, 1), lat_f, eye)
+
+        # Reciprocal lattice rows G = 2*pi * (L^-1)^T
+        G = (2.0 * math.pi) * torch.linalg.inv(lat_safe).transpose(-2, -1)  # (B, 3, 3)
+        H_half = _get_half_space_hkl_grid(device, max_h=7)  # (M_all, 3)
+        g_vecs = torch.einsum("mc,bcj->bmj", H_half, G)  # (B, M_all, 3)
+        g_sq = (g_vecs * g_vecs).sum(dim=-1)  # (B, M_all)
+
+        valid_k = has_lattice.unsqueeze(1) & (g_sq > 1e-8) & (g_sq <= (k_cut * k_cut))
+        m_max = min(max(int(valid_k.sum(dim=1).max().item()), 1), int(max_k))
+        # Prioritize valid vectors ordered by smallest ||g||^2
+        score = valid_k.float() - 1e-4 * g_sq
+        top_idx = torch.topk(score, k=m_max, dim=1).indices  # (B, M_max)
+
+        h_sel = H_half[top_idx]  # (B, M_max, 3)
+        g_sq_sel = torch.gather(g_sq, 1, top_idx)  # (B, M_max)
+        k_mask = torch.gather(valid_k, 1, top_idx).float()  # (B, M_max)
+
+        # Exact k . r = 2*pi * (h . f) -> bit-exact O(3) invariant
+        phase = (2.0 * math.pi) * torch.bmm(fc_f, h_sel.transpose(1, 2))  # (B, N, M_max)
+        c_phi = torch.cos(phase) * ev_f
+        s_phi = torch.sin(phase) * ev_f
+        w_k = (
+            (8.0 * math.pi / vol.clamp(min=1.0).view(B, 1))
+            * torch.exp(-g_sq_sel / (4.0 * eta * eta))
+            / g_sq_sel.clamp(min=1e-6)
+            * k_mask
+        )
+        return c_phi, s_phi, w_k, has_lattice
+
+
 class MultipoleEdgeMixerLayer(nn.Module):
     """
     Kernel-Fused Single-Gather O(NK) Spherical-Multipole (l=1..4) + Full-Rank Multiplicative
@@ -1719,6 +1797,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         global_readout: bool = False,
         use_qeq: bool = False,
         qeq_channels: int = 12,
+        use_split_ewald: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1730,7 +1809,8 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.center_gate = bool(center_gate)
         self.global_readout = bool(global_readout)
-        self.use_qeq = bool(use_qeq)
+        self.use_split_ewald = bool(use_split_ewald)
+        self.use_qeq = bool(use_qeq) or self.use_split_ewald
         self.qeq_channels = int(qeq_channels)
 
         # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
@@ -1851,6 +1931,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
             ent_valid,
         ) = geo_ctx[:9]
         nbr_dist = geo_ctx[9] if len(geo_ctx) > 9 else None
+        ewald_ctx = geo_ctx[10] if len(geo_ctx) > 10 else None
         B, S, D = x_tok.shape
         N, K = nbr_idx.shape[1], nbr_idx.shape[2]
         in_dtype = x_tok.dtype
@@ -1917,14 +1998,33 @@ class MultipoleEdgeMixerLayer(nn.Module):
                 q = (mu - chi) * inv_j  # (B, N, C_q), exact sum_i q_i == 0
 
                 if nbr_dist is not None:
+                    eta_e = 0.45
                     r_safe = nbr_dist.float().clamp(min=0.25)
                     q_nbr = q[b_idx, flat_nbr].view(B, N, K, self.qeq_channels)
-                    kernel = (
-                        (torch.special.erfc(0.45 * r_safe) / r_safe)
-                        * envelope.float().squeeze(-1)
-                        * nbr_mask.float()
-                    )
-                    phi = (q_nbr * kernel.unsqueeze(-1)).sum(dim=2) * ev_f
+                    erfc_over_r = (torch.special.erfc(eta_e * r_safe) / r_safe) * nbr_mask.float()
+                    kernel_sr = erfc_over_r * envelope.float().squeeze(-1)
+                    phi_sr_all = (q_nbr * kernel_sr.unsqueeze(-1)).sum(dim=2) * ev_f
+                    if self.use_split_ewald and ewald_ctx is not None:
+                        c_phi, s_phi, w_k, has_lattice = ewald_ctx
+                        c_lr = max(1, self.qeq_channels // 2)
+                        q_lr = q[..., :c_lr]
+                        # Exact real-space complement (no envelope!) + reciprocal structure-factor sum - self-potential
+                        phi_real_lr = (q_nbr[..., :c_lr] * erfc_over_r.unsqueeze(-1)).sum(dim=2)
+                        sc = torch.bmm(c_phi.transpose(1, 2), q_lr)
+                        ss = torch.bmm(s_phi.transpose(1, 2), q_lr)
+                        w_k_e = w_k.unsqueeze(-1)
+                        phi_recip_lr = torch.bmm(c_phi, sc * w_k_e) + torch.bmm(s_phi, ss * w_k_e)
+                        phi_self_lr = (2.0 * eta_e / math.sqrt(math.pi)) * q_lr
+                        phi_lr_periodic = (phi_real_lr + phi_recip_lr - phi_self_lr) * ev_f
+                        phi_lr = torch.where(
+                            has_lattice.view(B, 1, 1), phi_lr_periodic, phi_sr_all[..., :c_lr]
+                        )
+                        if c_lr < self.qeq_channels:
+                            phi = torch.cat([phi_lr, phi_sr_all[..., c_lr:]], dim=-1)
+                        else:
+                            phi = phi_lr
+                    else:
+                        phi = phi_sr_all
                 else:
                     phi = torch.zeros_like(q)
 

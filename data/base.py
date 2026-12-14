@@ -307,6 +307,7 @@ def collate_fn(batch, max_tokens: int = 512):
     _SPATIAL_KEYS = {
         "spatial_pair_feats", "spatial_dual_feats", "leaf_entity_id", "spatial_entity_valid",
         "spatial_nbr_idx", "spatial_nbr_vec", "spatial_nbr_mask",
+        "spatial_frac_coords", "spatial_lattice",
     }
     has_spatial_pair = ("spatial_pair_feats" in signal_names) and ("leaf_entity_id" in signal_names)
     has_spatial_dual = ("spatial_dual_feats" in signal_names) and ("leaf_entity_id" in signal_names)
@@ -315,6 +316,10 @@ def collate_fn(batch, max_tokens: int = 512):
         and ("spatial_nbr_vec" in signal_names)
         and ("spatial_nbr_mask" in signal_names)
         and ("leaf_entity_id" in signal_names)
+    )
+    has_spatial_cell = (
+        ("spatial_frac_coords" in signal_names)
+        and ("spatial_lattice" in signal_names)
     )
 
     for name in signal_names:
@@ -380,5 +385,18 @@ def collate_fn(batch, max_tokens: int = 512):
         structural_bias_indices["spatial_nbr_idx"] = nbr_idx
         structural_bias_indices["spatial_nbr_vec"] = nbr_vec
         structural_bias_indices["spatial_nbr_mask"] = nbr_mask
+
+    if has_spatial_cell:
+        max_n = max((sb["spatial_frac_coords"].size(0) for sb in bias_list), default=0)
+        frac_coords = torch.zeros(B, max_n, 3, dtype=torch.float32)
+        lattices = torch.zeros(B, 3, 3, dtype=torch.float32)
+        for b, sb in enumerate(bias_list):
+            fc = sb["spatial_frac_coords"]
+            n = fc.size(0)
+            if n > 0:
+                frac_coords[b, :n] = fc
+            lattices[b] = sb["spatial_lattice"]
+        structural_bias_indices["spatial_frac_coords"] = frac_coords
+        structural_bias_indices["spatial_lattice"] = lattices
 
     return batched_leaves, batched_masks, padding_mask, structural_bias_indices

@@ -463,7 +463,13 @@ def structure_to_json(structure, target_val: Optional[float] = None,
             frac_coords=True,
             k_neighbors=24,
         )
-        if spatial_precompute != "knn":
+        if spatial_precompute == "knn_cell":
+            import torch
+            doc["_spatial_cell"] = (
+                torch.from_numpy(frac_arr.astype(np.float32)),
+                torch.from_numpy(np.asarray(prim.lattice.matrix, dtype=np.float32)),
+            )
+        if spatial_precompute not in ("knn", "knn_cell"):
             doc["_spatial_pair_feats"] = compute_spatial_pair_features(
                 frac_arr,
                 lattice=prim.lattice.matrix,

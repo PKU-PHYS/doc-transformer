@@ -16,6 +16,7 @@ from .spatial import (
     EquivariantGeoMixerLayer,
     MultipoleRadialEncoder,
     MultipoleEdgeMixerLayer,
+    precompute_split_ewald_context,
 )
 
 
@@ -267,6 +268,7 @@ class ModernDocEncoderLayer(nn.Module):
         geo_global_readout: bool = False,
         geo_use_qeq: bool = False,
         geo_qeq_channels: int = 12,
+        geo_use_split_ewald: bool = False,
         layer_idx: int = 0,
         drop_path: float = 0.0,
     ):
@@ -351,6 +353,7 @@ class ModernDocEncoderLayer(nn.Module):
                 global_readout=geo_global_readout,
                 use_qeq=geo_use_qeq,
                 qeq_channels=geo_qeq_channels,
+                use_split_ewald=geo_use_split_ewald,
             )
             self.geo_mixer = None
             self.drop_path_geo = DropPath(drop_path)
@@ -723,6 +726,7 @@ class GlobalTransformer(nn.Module):
                     geo_global_readout=config.spatial_global_readout,
                     geo_use_qeq=config.spatial_qeq,
                     geo_qeq_channels=config.spatial_qeq_channels,
+                    geo_use_split_ewald=config.spatial_split_ewald,
                     layer_idx=i,
                     drop_path=dpr[i],
                 )
@@ -1080,6 +1084,17 @@ class GlobalTransformer(nn.Module):
                         nbr_dist_m = torch.linalg.norm(
                             bias_indices["spatial_nbr_vec"].float(), dim=-1
                         )  # (B, N_m, K_m) fp32
+                        ewald_ctx_m = None
+                        if (
+                            getattr(self.config, "spatial_split_ewald", False)
+                            and "spatial_frac_coords" in bias_indices
+                            and "spatial_lattice" in bias_indices
+                        ):
+                            ewald_ctx_m = precompute_split_ewald_context(
+                                bias_indices["spatial_frac_coords"],
+                                bias_indices["spatial_lattice"],
+                                ent_valid_m,
+                            )
                         mp_ctx = (
                             nbr_idx_m,
                             nbr_mask_m,
@@ -1091,6 +1106,7 @@ class GlobalTransformer(nn.Module):
                             ent_count_m,
                             ent_valid_m,
                             nbr_dist_m,
+                            ewald_ctx_m,
                         )
                         mp_e_state = torch.zeros(
                             B, N_m, K_m, self.geo_d_edge, device=x.device, dtype=x.dtype

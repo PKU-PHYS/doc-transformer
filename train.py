@@ -1229,6 +1229,9 @@ def main():
                         help="Enable differentiable charge-neutral Latent-QEq equilibration inside MultipoleEdgeMixerLayer")
     parser.add_argument("--spatial-qeq-channels", type=int, default=None,
                         help="Number of latent charge channels for --spatial-qeq (default 12)")
+    parser.add_argument("--spatial-split-ewald", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable on-the-fly FP32 GPU reciprocal-space Split-Ewald (requires --spatial-precompute knn_cell)")
     parser.add_argument("--spatial-lr", type=float, default=None,
                         help="Dedicated AdamW learning rate for spatial mixer parameters (decoupled from lr and bias_lr)")
     parser.add_argument("--multi-mask-k", type=int, default=None,
@@ -1428,6 +1431,10 @@ def main():
         model_config.spatial_qeq = args.spatial_qeq
     if args.spatial_qeq_channels is not None:
         model_config.spatial_qeq_channels = args.spatial_qeq_channels
+    if args.spatial_split_ewald is not None:
+        model_config.spatial_split_ewald = args.spatial_split_ewald
+        if args.spatial_split_ewald:
+            model_config.spatial_qeq = True
     if args.spatial_lr is not None:
         train_config.spatial_lr = args.spatial_lr
     if args.multi_mask_k is not None:
