@@ -1232,6 +1232,12 @@ def main():
     parser.add_argument("--spatial-split-ewald", action=argparse.BooleanOptionalAction,
                         default=None,
                         help="Enable on-the-fly FP32 GPU reciprocal-space Split-Ewald (requires --spatial-precompute knn_cell)")
+    parser.add_argument("--spatial-attn-bias", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable live supercell-invariant 3D edge-to-SDPA attention bias into Main Transformer")
+    parser.add_argument("--spatial-rev-edge", action=argparse.BooleanOptionalAction,
+                        default=None,
+                        help="Enable on-the-fly symmetric reverse-edge (rev_slot) bond coupling in MultipoleEdgeMixerLayer")
     parser.add_argument("--spatial-lr", type=float, default=None,
                         help="Dedicated AdamW learning rate for spatial mixer parameters (decoupled from lr and bias_lr)")
     parser.add_argument("--multi-mask-k", type=int, default=None,
@@ -1435,6 +1441,10 @@ def main():
         model_config.spatial_split_ewald = args.spatial_split_ewald
         if args.spatial_split_ewald:
             model_config.spatial_qeq = True
+    if args.spatial_attn_bias is not None:
+        model_config.spatial_attn_bias = args.spatial_attn_bias
+    if args.spatial_rev_edge is not None:
+        model_config.spatial_rev_edge = args.spatial_rev_edge
     if args.spatial_lr is not None:
         train_config.spatial_lr = args.spatial_lr
     if args.multi_mask_k is not None:

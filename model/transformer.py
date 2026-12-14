@@ -17,6 +17,7 @@ from .spatial import (
     MultipoleRadialEncoder,
     MultipoleEdgeMixerLayer,
     precompute_split_ewald_context,
+    precompute_reverse_edge_slots,
 )
 
 
@@ -269,6 +270,8 @@ class ModernDocEncoderLayer(nn.Module):
         geo_use_qeq: bool = False,
         geo_qeq_channels: int = 12,
         geo_use_split_ewald: bool = False,
+        geo_use_attn_bias: bool = False,
+        geo_use_rev_edge: bool = False,
         layer_idx: int = 0,
         drop_path: float = 0.0,
     ):
@@ -354,6 +357,9 @@ class ModernDocEncoderLayer(nn.Module):
                 use_qeq=geo_use_qeq,
                 qeq_channels=geo_qeq_channels,
                 use_split_ewald=geo_use_split_ewald,
+                n_heads=n_heads,
+                use_attn_bias=geo_use_attn_bias,
+                use_rev_edge=geo_use_rev_edge,
             )
             self.geo_mixer = None
             self.drop_path_geo = DropPath(drop_path)
@@ -727,6 +733,8 @@ class GlobalTransformer(nn.Module):
                     geo_use_qeq=config.spatial_qeq,
                     geo_qeq_channels=config.spatial_qeq_channels,
                     geo_use_split_ewald=config.spatial_split_ewald,
+                    geo_use_attn_bias=config.spatial_attn_bias,
+                    geo_use_rev_edge=config.spatial_rev_edge,
                     layer_idx=i,
                     drop_path=dpr[i],
                 )
@@ -779,10 +787,12 @@ class GlobalTransformer(nn.Module):
                 if config.spatial_global_readout:
                     self.mp_u_readout_norm = RMSNorm(config.d_model)
                     self.mp_u_readout_proj = nn.Linear(config.d_model, config.d_model, bias=False)
+                    self.mp_u_readout_drop = nn.Dropout(config.dropout)
                     nn.init.zeros_(self.mp_u_readout_proj.weight)
                 else:
                     self.mp_u_readout_norm = None
                     self.mp_u_readout_proj = None
+                    self.mp_u_readout_drop = None
             elif self.use_spatial and self.spatial_mode == "geo_mixer":
                 self.spatial_encoder = None
                 self.frame_spatial_layers = None
@@ -1049,6 +1059,7 @@ class GlobalTransformer(nn.Module):
 
             # Universal O(NK) Spherical-Multipole (l=1..4) Edge-Node Mixer context (computed ONCE)
             mp_ctx = None
+            mp_leaf_ent = None
             mp_e_state = None
             mp_m_state = None
             mp_u_state = None
@@ -1095,6 +1106,14 @@ class GlobalTransformer(nn.Module):
                                 bias_indices["spatial_lattice"],
                                 ent_valid_m,
                             )
+                        rev_ctx_m = None
+                        if getattr(self.config, "spatial_rev_edge", False):
+                            rev_ctx_m = precompute_reverse_edge_slots(
+                                nbr_idx_m,
+                                bias_indices["spatial_nbr_vec"],
+                                nbr_mask_m,
+                            )
+                        mp_leaf_ent = leaf_ent_m
                         mp_ctx = (
                             nbr_idx_m,
                             nbr_mask_m,
@@ -1107,6 +1126,7 @@ class GlobalTransformer(nn.Module):
                             ent_valid_m,
                             nbr_dist_m,
                             ewald_ctx_m,
+                            rev_ctx_m,
                         )
                         mp_e_state = torch.zeros(
                             B, N_m, K_m, self.geo_d_edge, device=x.device, dtype=x.dtype
@@ -1230,6 +1250,14 @@ class GlobalTransformer(nn.Module):
                         if R > 0:
                             delta_geo = F.pad(delta_geo, (0, 0, R, 0), value=0.0)
                         h_attn_in = h_attn + delta_geo
+                        if layer.multipole_mixer.use_attn_bias and mp_leaf_ent is not None:
+                            mp_ab = layer.multipole_mixer.compute_attn_bias(
+                                mp_e_state, mp_ctx[0], mp_ctx[1], mp_ctx[4], mp_ctx[8], mp_leaf_ent, target_dtype=x.dtype
+                            )
+                            if mp_ab is not None:
+                                if R > 0:
+                                    mp_ab = F.pad(mp_ab, (R, 0, R, 0), value=0.0)
+                                lmask = mp_ab if lmask is None else (lmask + mp_ab)
                     elif geo_ctx is not None and layer.geo_mixer is not None:
                         delta_geo, v_eq = layer.geo_mixer(h_attn[:, R:, :], v_eq, geo_ctx)
                         delta_geo = layer.drop_path_geo(delta_geo)
@@ -1293,6 +1321,14 @@ class GlobalTransformer(nn.Module):
                             out = torch.cat([out[:, :R, :], out[:, R:, :] + delta_geo], dim=1)
                         else:
                             out = out + delta_geo
+                        if layer.multipole_mixer.use_attn_bias and mp_leaf_ent is not None:
+                            mp_ab = layer.multipole_mixer.compute_attn_bias(
+                                mp_e_state, mp_ctx[0], mp_ctx[1], mp_ctx[4], mp_ctx[8], mp_leaf_ent, target_dtype=x.dtype
+                            )
+                            if mp_ab is not None:
+                                if R > 0:
+                                    mp_ab = F.pad(mp_ab, (R, 0, R, 0), value=0.0)
+                                lmask = mp_ab if lmask is None else (lmask + mp_ab)
                     elif geo_ctx is not None and layer.geo_mixer is not None:
                         delta_geo, v_eq = layer.geo_mixer(out[:, R:, :], v_eq, geo_ctx)
                         delta_geo = layer.drop_path_geo(delta_geo)
@@ -1324,6 +1360,8 @@ class GlobalTransformer(nn.Module):
             if mp_ctx is not None and getattr(self, "mp_u_readout_proj", None) is not None:
                 has_any_ent = mp_ctx[8].any(dim=1).to(out_tok.dtype).view(B, 1, 1)
                 u_ro = self.mp_u_readout_proj(self.mp_u_readout_norm(mp_u_state.to(out_tok.dtype)))
+                if getattr(self, "mp_u_readout_drop", None) is not None:
+                    u_ro = self.mp_u_readout_drop(u_ro)
                 out_tok = out_tok + u_ro.unsqueeze(1) * has_any_ent
             return self.out_norm(out_tok)
 

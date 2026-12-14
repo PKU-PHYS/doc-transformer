@@ -1772,6 +1772,48 @@ def precompute_split_ewald_context(
         return c_phi, s_phi, w_k, has_lattice
 
 
+def precompute_reverse_edge_slots(
+    nbr_idx: Tensor,
+    nbr_vec: Tensor,
+    nbr_mask: Tensor,
+    tol: float = 2e-2,
+) -> Tuple[Tensor, Tensor]:
+    """
+    Compute periodic anti-parallel reverse-edge slot indices once on GPU (FP32).
+
+    For each directed edge (i, k) pointing to j = nbr_idx[i, k] with displacement
+    r_ik = nbr_vec[i, k], finds the slot k' on entity j such that:
+      nbr_idx[j, k'] == i  AND  ||nbr_vec[j, k'] + r_ik|| < tol.
+    Matching both target index and anti-parallel displacement guarantees exact
+    periodic-image pairing even in small unit cells (N=1..2) where (i, j) repeats.
+
+    Returns:
+        rev_slot: (B, N, K) long — reverse slot k' on neighbor j (clamped 0..K-1)
+        has_rev:  (B, N, K) bool — True iff an exact anti-parallel reverse edge exists
+    """
+    B, N, K = nbr_idx.shape
+    device = nbr_idx.device
+    if N == 0 or K == 0:
+        return (
+            torch.zeros(B, N, K, device=device, dtype=torch.long),
+            torch.zeros(B, N, K, device=device, dtype=torch.bool),
+        )
+    with torch.amp.autocast("cuda", enabled=False):
+        safe_nbr = nbr_idx.clamp(0, N - 1).long()
+        b_idx = torch.arange(B, device=device).view(B, 1, 1)
+        nbr_idx_j = nbr_idx[b_idx, safe_nbr]            # (B, N, K, K)
+        nbr_vec_j = nbr_vec.float()[b_idx, safe_nbr]    # (B, N, K, K, 3)
+        nbr_mask_j = nbr_mask[b_idx, safe_nbr]          # (B, N, K, K)
+
+        i_idx = torch.arange(N, device=device).view(1, N, 1, 1)
+        valid_match = (nbr_idx_j == i_idx) & nbr_mask_j & nbr_mask.unsqueeze(3)
+        vec_err = torch.linalg.norm(nbr_vec.float().unsqueeze(3) + nbr_vec_j, dim=-1)  # (B, N, K, K)
+        vec_err = vec_err.masked_fill(~valid_match, 1e6)
+        min_err, rev_slot = vec_err.min(dim=-1)         # (B, N, K)
+        has_rev = (min_err < tol) & nbr_mask
+    return rev_slot, has_rev
+
+
 class MultipoleEdgeMixerLayer(nn.Module):
     """
     Kernel-Fused Single-Gather O(NK) Spherical-Multipole (l=1..4) + Full-Rank Multiplicative
@@ -1798,6 +1840,9 @@ class MultipoleEdgeMixerLayer(nn.Module):
         use_qeq: bool = False,
         qeq_channels: int = 12,
         use_split_ewald: bool = False,
+        n_heads: int = 8,
+        use_attn_bias: bool = False,
+        use_rev_edge: bool = False,
     ):
         super().__init__()
         self.d_model = d_model
@@ -1812,6 +1857,9 @@ class MultipoleEdgeMixerLayer(nn.Module):
         self.use_split_ewald = bool(use_split_ewald)
         self.use_qeq = bool(use_qeq) or self.use_split_ewald
         self.qeq_channels = int(qeq_channels)
+        self.n_heads = int(n_heads)
+        self.use_attn_bias = bool(use_attn_bias)
+        self.use_rev_edge = bool(use_rev_edge)
 
         # Per-order parity (-1)^l for l=1,2,3,4 -> (1, 1, 1, 4, 1)
         self.register_buffer(
@@ -1887,6 +1935,22 @@ class MultipoleEdgeMixerLayer(nn.Module):
             self.qeq_node_proj = None
             self.qeq_u_proj = None
 
+        if self.use_attn_bias:
+            # Live supercell-invariant 3D edge-to-SDPA attention bias (zero-init, 512 params/layer)
+            self.edge_to_attn_bias = nn.Linear(d_edge, self.n_heads, bias=False)
+            nn.init.zeros_(self.edge_to_attn_bias.weight)
+            self.attn_bias_alpha = nn.Parameter(torch.full((self.n_heads,), -3.5))
+        else:
+            self.edge_to_attn_bias = None
+            self.attn_bias_alpha = None
+
+        if self.use_rev_edge:
+            # Zero-init symmetric reverse-edge (j->i) projection into directed edge state
+            self.edge_rev_proj = nn.Linear(d_edge, d_edge, bias=False)
+            nn.init.zeros_(self.edge_rev_proj.weight)
+        else:
+            self.edge_rev_proj = None
+
         # Batched on-site O(N) multipole invariants (4 orders x 12 x 12, bias-free -> exact O(3))
         scale = 1.0 / math.sqrt(float(self.c_l))
         self.m_U_weight = nn.Parameter(torch.empty(4, self.c_l, self.c_l).uniform_(-scale, scale))
@@ -1932,6 +1996,7 @@ class MultipoleEdgeMixerLayer(nn.Module):
         ) = geo_ctx[:9]
         nbr_dist = geo_ctx[9] if len(geo_ctx) > 9 else None
         ewald_ctx = geo_ctx[10] if len(geo_ctx) > 10 else None
+        rev_ctx = geo_ctx[11] if len(geo_ctx) > 11 else None
         B, S, D = x_tok.shape
         N, K = nbr_idx.shape[1], nbr_idx.shape[2]
         in_dtype = x_tok.dtype
@@ -2063,6 +2128,12 @@ class MultipoleEdgeMixerLayer(nn.Module):
             e_cur = e_state
             z_ik = (self.edge_norm(e_cur) + pair_mod) * nbr_mask_f
 
+        if self.edge_rev_proj is not None and rev_ctx is not None:
+            rev_slot, has_rev = rev_ctx
+            e_rev = e_cur[b_idx, flat_nbr, rev_slot.view(B, N * K)].view(B, N, K, self.d_edge)
+            e_rev_in = e_rev if layer_idx == 0 else self.edge_norm(e_rev)
+            z_ik = z_ik + self.drop(self.edge_rev_proj(e_rev_in)) * has_rev.unsqueeze(-1).to(dtype)
+
         u_scale, u_shift = self.u_to_edge_film(self.u_norm(u_next)).chunk(2, dim=-1)
         z_ik = (z_ik * (1.0 + u_scale.view(B, 1, 1, self.d_edge)) + u_shift.view(B, 1, 1, self.d_edge)) * nbr_mask_f
 
@@ -2158,5 +2229,55 @@ class MultipoleEdgeMixerLayer(nn.Module):
 
         delta_tok = torch.gather(dh_ent.to(in_dtype), 1, safe_id_exp) * has_ent_f
         return delta_tok, e_next, m_next, u_next
+
+    def compute_attn_bias(
+        self,
+        e_next: Tensor,
+        nbr_idx: Tensor,
+        nbr_mask: Tensor,
+        envelope: Tensor,
+        ent_valid: Tensor,
+        leaf_ent: Tensor,
+        target_dtype: torch.dtype,
+    ) -> Optional[Tensor]:
+        """
+        Compute live supercell-invariant 3D edge-to-SDPA attention bias (B, H, S, S).
+
+        Exact m-fold supercell-invariant convex mixture in FP32:
+            w_{i,k} = env_{i,k} / sum_{k'} env_{i,k'}
+            S_{i,j,h} = sum_{k: j_k = j} w_{i,k} * exp(6 * tanh(b_{i,k,h} / 6))
+            B_{i,j,h} = log((1 - g_h) + g_h * N_valid * S_{i,j,h})
+        where g_h = 0.9999 * sigmoid(alpha_h). Non-spatial tokens (leaf_ent < 0)
+        strictly receive 0.0 bias.
+        """
+        if self.edge_to_attn_bias is None:
+            return None
+        B, N, K, _ = e_next.shape
+        H = self.n_heads
+        S = leaf_ent.size(1)
+        if N == 0:
+            return None
+        with torch.amp.autocast("cuda", enabled=False):
+            b_nk = 6.0 * torch.tanh(self.edge_to_attn_bias(e_next.float()) / 6.0)  # (B, N, K, H)
+            env_f = envelope.float() * nbr_mask.float().unsqueeze(-1)              # (B, N, K, 1)
+            w_ik = env_f / env_f.sum(dim=2, keepdim=True).clamp(min=1e-6)          # (B, N, K, 1)
+            mass_nk = w_ik * torch.exp(b_nk)                                       # (B, N, K, H)
+            safe_nbr = nbr_idx.clamp(0, N - 1).long()
+            mass_nn = torch.zeros(B, N, N, H, device=e_next.device, dtype=torch.float32)
+            mass_nn.scatter_add_(2, safe_nbr.unsqueeze(-1).expand(B, N, K, H), mass_nk)
+            g_h = 0.9999 * torch.sigmoid(self.attn_bias_alpha.float()).view(1, 1, 1, H)
+            n_valid = ent_valid.float().sum(dim=1).clamp(min=1.0).view(B, 1, 1, 1)
+            B_nn = torch.log((1.0 - g_h) + g_h * n_valid * mass_nn)                # (B, N, N, H)
+
+            valid_leaf = (leaf_ent >= 0) & (leaf_ent < N)                          # (B, S)
+            safe_leaf = leaf_ent.clamp(0, N - 1).long()                            # (B, S)
+            b_idx_s = torch.arange(B, device=e_next.device).unsqueeze(1)
+            B_sn = B_nn[b_idx_s, safe_leaf]                                        # (B, S, N, H)
+            B_ss = torch.gather(
+                B_sn, 2, safe_leaf.unsqueeze(1).unsqueeze(-1).expand(B, S, S, H)
+            )                                                                      # (B, S, S, H)
+            pair_valid = valid_leaf.unsqueeze(2) & valid_leaf.unsqueeze(1)         # (B, S, S)
+            B_ss = B_ss.masked_fill(~pair_valid.unsqueeze(-1), 0.0)
+        return B_ss.permute(0, 3, 1, 2).contiguous().to(target_dtype)
 
 
